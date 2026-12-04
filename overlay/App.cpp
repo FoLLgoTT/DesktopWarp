@@ -11,6 +11,7 @@
 
 #include <Windows.h>
 #include <shellapi.h>
+#include <TlHelp32.h>
 
 #include <atomic>
 #include <filesystem>
@@ -68,7 +69,37 @@ namespace
             error = L"distortionBowY must be > 0.";
             return false;
         }
+        if (p.anamorphicFactor <= 0)
+        {
+            error = L"anamorphicFactor must be > 0.";
+            return false;
+        }
         return true;
+    }
+
+    // Returns the first running program from names (normalized "name.exe"), or an empty string.
+    std::wstring FindRunningProcess(const std::vector<std::wstring>& names)
+    {
+        if (names.empty())
+            return {};
+        const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snapshot == INVALID_HANDLE_VALUE)
+            return {};
+        std::wstring found;
+        PROCESSENTRY32W entry{ sizeof(entry) };
+        for (BOOL ok = Process32FirstW(snapshot, &entry); ok && found.empty(); ok = Process32NextW(snapshot, &entry))
+        {
+            for (const auto& name : names)
+            {
+                if (_wcsicmp(entry.szExeFile, name.c_str()) == 0)
+                {
+                    found = entry.szExeFile;
+                    break;
+                }
+            }
+        }
+        CloseHandle(snapshot);
+        return found;
     }
 
     std::filesystem::file_time_type WriteTime(const std::wstring& path)
@@ -93,6 +124,7 @@ namespace
         bool CreateOverlay();
         void DestroyOverlay();
         void UpdateCanvas();
+        void UpdateAnamorphicPause(double anamorphicFactor);
         void LogError(const std::wstring& error);
         void Idle(DWORD ms);
 
@@ -115,6 +147,9 @@ namespace
         ULONGLONG m_nextCanvasCheck = 0;
         std::filesystem::file_time_type m_configTime{};
         ULONGLONG m_nextConfigCheck = 0;
+        std::vector<std::wstring> m_anamorphicOffProcesses;
+        std::wstring m_anamorphicPausedBy;
+        ULONGLONG m_nextProcessCheck = 0;
 
         HWND m_control = nullptr;
         UINT m_taskbarCreated = 0;
@@ -263,6 +298,8 @@ namespace
             m_rebuild = true;
         m_displaySpec = display;
         m_configTime = WriteTime(path);
+        m_anamorphicOffProcesses = config.settings.anamorphicOffProcesses;
+        m_nextProcessCheck = 0;
         {
             std::lock_guard lock(m_state.mutex);
             m_state.params = config.params;
@@ -340,6 +377,26 @@ namespace
         Log(description);
         std::lock_guard lock(m_state.mutex);
         m_state.canvasInfo = description;
+        ++m_state.version;
+    }
+
+    void App::UpdateAnamorphicPause(double anamorphicFactor)
+    {
+        // Polled once per second; the snapshot of all processes takes well below a millisecond.
+        const ULONGLONG now = GetTickCount64();
+        if (now < m_nextProcessCheck)
+            return;
+        m_nextProcessCheck = now + 1000;
+
+        const std::wstring running = anamorphicFactor != 1.0 ? FindRunningProcess(m_anamorphicOffProcesses) : std::wstring();
+        if (running == m_anamorphicPausedBy)
+            return;
+        if (anamorphicFactor != 1.0)
+            Log(running.empty() ? L"Anamorphic correction on (" + m_anamorphicPausedBy + L" has exited)."
+                                : L"Anamorphic correction off while " + running + L" is running.");
+        m_anamorphicPausedBy = running;
+        std::lock_guard lock(m_state.mutex);
+        m_state.anamorphicPausedBy = running;
         ++m_state.version;
     }
 
@@ -671,6 +728,9 @@ namespace
                 enabled = m_state.enabled;
                 testPattern = m_state.testPattern;
             }
+            UpdateAnamorphicPause(params.anamorphicFactor);
+            if (!m_anamorphicPausedBy.empty())
+                params.anamorphicFactor = 1.0;
 
             if (!enabled)
             {

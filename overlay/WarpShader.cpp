@@ -33,7 +33,8 @@ cbuffer WarpConstants : register(b0)
     float2 cursorInvTex;
     float4 canvasRect;     // desktop area in normalized canvas coordinates (origin, size)
     float2 canvasSize;     // canvas in pixels
-    float2 padding;
+    float anamorphicFactor; // horizontal stretch of the anamorphic lens, 1 = none
+    float padding;
 };
 
 Texture2D desktopTex : register(t0);
@@ -62,7 +63,8 @@ float3 TestPatternColor(float2 texel)
     float2 dist = abs(frac(texel / cell + 0.5) - 0.5) * cell;
     float3 col = (min(dist.x, dist.y) < 1.5) ? float3(1.0, 1.0, 1.0) : float3(0.0, 0.0, 0.0);
     float2 c = texel - canvasSize * 0.5;
-    if (abs(length(c) - canvasSize.y * 4.0 / 9.0) < 2.0)
+    // the circle is squeezed like the desktop: it looks round through the lens when anamorphicFactor is right
+    if (abs(length(float2(c.x * anamorphicFactor, c.y)) - canvasSize.y * 4.0 / 9.0) < 2.0)
         col = float3(0.0, 1.0, 0.0);
     if (abs(c.x) < 2.5 || abs(c.y) < 2.5)
         col = float3(1.0, 1.0, 1.0);
@@ -186,6 +188,11 @@ float4 PSMain(VSOut input) : SV_Target
         uv.y = lerp(y * abs(y) * 2.00001, uv.y - 0.5, linearityCorrectionY) + 0.5;
     }
 
+    // anamorphic lens: squeeze the desktop around the canvas center, the lens stretches it back.
+    // The test pattern is not squeezed so that it still covers the whole canvas for the geometry calibration.
+    if (testPattern < 0.5)
+        uv.x = (uv.x - 0.5) * anamorphicFactor + 0.5;
+
     uv = (uv - canvasRect.xy) / canvasRect.zw;
     float3 result = Bicubic(uv, invSize);
 
@@ -229,6 +236,7 @@ WarpConstants MakeWarpConstants(const WarpParams& p, unsigned width, unsigned he
     c.trapezBottom = static_cast<float>(p.trapezBottom);
     c.linearityCorrectionX = static_cast<float>(p.linearityCorrectionX);
     c.linearityCorrectionY = static_cast<float>(p.linearityCorrectionY);
+    c.anamorphicFactor = static_cast<float>(p.anamorphicFactor);
     c.canvasScaleX = 1.0f;
     c.canvasScaleY = 1.0f;
     c.canvasSizeX = c.sizeX;

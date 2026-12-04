@@ -2,7 +2,8 @@
 
 Warps the entire Windows desktop, including the mouse pointer, for projection onto a curved screen.
 The geometry formula is a 1:1 port of `main()` from
-[FoLLgoTT/Warping `warping.hlsl`](https://github.com/FoLLgoTT/Warping). The parameters have the same names and the same meaning.
+[FoLLgoTT/Warping `warping.hlsl`](https://github.com/FoLLgoTT/Warping). The parameters have the same names and the same meaning;
+`anamorphicFactor` is added for projectors with an anamorphic lens.
 
 ![Test pattern before and after warping](docs/example.png)
 
@@ -101,6 +102,27 @@ the canvas equals the desktop again. This is correct because the formula works w
 Limitation: the overlay can only draw inside the desktop.
 Image parts that the warp would move into the bars (negative factors, barrel shape) are cut off.
 Positive factors pull the image inwards and are not a problem.
+
+## Anamorphic lens
+
+An anamorphic lens stretches the projected image horizontally (e.g. by 1.33). `[Geometry] anamorphicFactor` compensates
+for it: the desktop is squeezed horizontally by 1/factor around the center of the native canvas, and the lens
+stretches it back to the correct aspect ratio (black bars left and right on the panel). With a lens that compresses
+vertically instead, enter its aspect ratio change as well (e.g. 1/0.75 = 1.33). `1` = no lens.
+
+- The warp stays relative to the native canvas (the full output signal); the squeeze is applied on top of it,
+  so the geometry values do not change when the factor changes. The mouse pointer follows, clicks hit what is visible.
+- The factor can be set in the INI, with `--anamorphicFactor 1.33` or in the calibration console (and saved with S).
+- The test pattern is not squeezed, so it still covers the whole canvas for the geometry calibration. Only its circle
+  is drawn squeezed: it looks round on the screen when the factor is right.
+
+Video players scale for the lens themselves. While one of the programs in `[Settings] anamorphicOffProcesses` runs,
+the squeeze is switched off automatically and switched on again when they exit (checked once per second, shown in the
+log and the calibration console):
+
+```ini
+anamorphicOffProcesses=mpc-hc64.exe, mpc-hc.exe, mpc-be64.exe, mpc-be.exe, mpv.exe   ; default; comma separated, ".exe" optional, empty = never
+```
 
 ## Start menu and taskbar (UIAccess)
 

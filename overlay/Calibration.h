@@ -15,6 +15,7 @@ struct SharedState
     bool enabled = true;
     bool testPattern = false;
     std::wstring canvasInfo;
+    std::wstring anamorphicPausedBy;     // running program that switches anamorphicFactor off, empty = active
     std::atomic<unsigned> version{ 0 };  // incremented on every change
 };
 

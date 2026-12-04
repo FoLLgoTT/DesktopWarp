@@ -23,6 +23,7 @@ const std::vector<ParamInfo>& GetParamTable()
         { L"trapezBottom",         &WarpParams::trapezBottom,         1.0, 0.005, 0.05 },
         { L"linearityCorrectionX", &WarpParams::linearityCorrectionX, 1.0, 0.01,  none },
         { L"linearityCorrectionY", &WarpParams::linearityCorrectionY, 1.0, 0.01,  none },
+        { L"anamorphicFactor",     &WarpParams::anamorphicFactor,     1.0, 0.01,  0.25 },
     };
     return table;
 }
@@ -92,11 +93,16 @@ Vec2 MapOutputToSource(const WarpParams& p, Vec2 uv)
     return uv;
 }
 
+Vec2 ApplyAnamorphic(double anamorphicFactor, Vec2 position)
+{
+    return { (position.x - 0.5) * anamorphicFactor + 0.5, position.y };
+}
+
 Vec2 MapDesktopToSource(const WarpParams& params, const Canvas& canvas, Vec2 out)
 {
     const Vec2 canvasOut{ (canvas.desktop.x + out.x * canvas.desktop.width) / canvas.width,
                           (canvas.desktop.y + out.y * canvas.desktop.height) / canvas.height };
-    const Vec2 src = MapOutputToSource(params, canvasOut);
+    const Vec2 src = ApplyAnamorphic(params.anamorphicFactor, MapOutputToSource(params, canvasOut));
     return { (src.x * canvas.width - canvas.desktop.x) / canvas.desktop.width,
              (src.y * canvas.height - canvas.desktop.y) / canvas.desktop.height };
 }

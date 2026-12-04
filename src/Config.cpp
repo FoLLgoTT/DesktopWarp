@@ -12,10 +12,15 @@ namespace
     const wchar_t* kGeometrySection = L"Geometry";
     const wchar_t* kSettingsSection = L"Settings";
 
-    std::wstring ReadString(const std::wstring& path, const wchar_t* section, const wchar_t* key)
+    std::wstring ReadString(const std::wstring& path, const wchar_t* section, const wchar_t* key, bool* present = nullptr)
     {
-        wchar_t buffer[512] = {};
-        GetPrivateProfileStringW(section, key, L"", buffer, static_cast<DWORD>(std::size(buffer)), path.c_str());
+        const wchar_t missing[] = L"\x01";
+        wchar_t buffer[1024] = {};
+        GetPrivateProfileStringW(section, key, missing, buffer, static_cast<DWORD>(std::size(buffer)), path.c_str());
+        if (present)
+            *present = wcscmp(buffer, missing) != 0;
+        if (wcscmp(buffer, missing) == 0)
+            return {};
         std::wstring value = buffer;
         const auto comment = value.find_first_of(L";#");
         if (comment != std::wstring::npos)
@@ -73,6 +78,33 @@ bool ParseDouble(const std::wstring& text, double& value)
     return end && *end == L'\0' && std::isfinite(value);
 }
 
+std::vector<std::wstring> ParseProcessList(const std::wstring& text)
+{
+    std::vector<std::wstring> names;
+    size_t start = 0;
+    while (start <= text.size())
+    {
+        size_t end = text.find(L',', start);
+        if (end == std::wstring::npos)
+            end = text.size();
+        std::wstring name = text.substr(start, end - start);
+        while (!name.empty() && iswspace(name.front()))
+            name.erase(name.begin());
+        while (!name.empty() && iswspace(name.back()))
+            name.pop_back();
+        if (const auto slash = name.find_last_of(L"\\/"); slash != std::wstring::npos)
+            name.erase(0, slash + 1);
+        if (!name.empty())
+        {
+            if (name.size() < 4 || _wcsicmp(name.c_str() + name.size() - 4, L".exe") != 0)
+                name += L".exe";
+            names.push_back(name);
+        }
+        start = end + 1;
+    }
+    return names;
+}
+
 bool LoadConfig(const std::wstring& path, Config& config, std::wstring& error)
 {
     const std::wstring fullPath = std::filesystem::absolute(path).wstring();
@@ -101,6 +133,10 @@ bool LoadConfig(const std::wstring& path, Config& config, std::wstring& error)
         s.display = v;
     if (auto v = ReadString(fullPath, kSettingsSection, L"canvas"); !v.empty())
         s.canvas = v;
+    bool present = false;
+    const std::wstring processes = ReadString(fullPath, kSettingsSection, L"anamorphicOffProcesses", &present);
+    if (present)
+        s.anamorphicOffProcesses = ParseProcessList(processes);  // empty = never switch off
     return true;
 }
 

@@ -99,13 +99,14 @@ void Calibration::ThreadMain()
         {
             WarpParams params;
             bool enabled, testPattern;
-            std::wstring canvasInfo;
+            std::wstring canvasInfo, anamorphicPausedBy;
             {
                 std::lock_guard lock(m_state.mutex);
                 params = m_state.params;
                 enabled = m_state.enabled;
                 testPattern = m_state.testPattern;
                 canvasInfo = m_state.canvasInfo;
+                anamorphicPausedBy = m_state.anamorphicPausedBy;
                 shownVersion = m_state.version;
             }
             std::wstring screen = L"\x1b[2J\x1b[H\x1b[?25l";
@@ -125,6 +126,8 @@ void Calibration::ThreadMain()
             screen += enabled ? L"on" : L"OFF";
             screen += L"    Test pattern: ";
             screen += testPattern ? L"on" : L"off";
+            if (params.anamorphicFactor != 1.0)
+                screen += L"    Anamorphic: " + (anamorphicPausedBy.empty() ? std::wstring(L"on") : L"off while " + anamorphicPausedBy + L" runs");
             screen += L"\r\n\r\n" + message;
             Write(out, screen);
             redraw = false;

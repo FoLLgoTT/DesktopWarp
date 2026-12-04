@@ -259,6 +259,27 @@ int main()
     const Canvas pillarbox{ 200, kHeight, { 20, 0, kWidth, kHeight } };
     failures += Compare(gpu, "pillarbox", trapezoid, &pillarbox);
     failures += Compare(gpu, "pillar-ident", identity, &pillarbox);
+
+    // anamorphic lens: desktop squeezed around the center of the native canvas, after the warp
+    WarpParams anamorphic = curved;
+    anamorphic.anamorphicFactor = 4.0 / 3.0;
+    failures += Compare(gpu, "anamorphic", anamorphic);
+    failures += Compare(gpu, "anamorph-box", anamorphic, &letterbox);
+    failures += Compare(gpu, "anamorph-pill", anamorphic, &pillarbox);
+
+    // the test pattern is not squeezed: its red frame stays at the edge of the canvas
+    {
+        WarpParams lens;
+        lens.anamorphicFactor = 4.0 / 3.0;
+        WarpConstants c = MakeWarpConstants(lens, kWidth, kHeight);
+        c.testPattern = 1.0f;
+        const auto image = Render(gpu, c);
+        const float* edge = &image[((kHeight / 2) * kWidth + 2) * 4];
+        const bool ok = edge[0] > 0.99f && edge[1] < 0.01f && edge[2] < 0.01f;
+        std::printf("pattern frame  -> %s\n", ok ? "ok" : "FAILED");
+        failures += ok ? 0 : 1;
+    }
+
     failures += CursorTest(gpu);
 
     // solid color mode used by the self test

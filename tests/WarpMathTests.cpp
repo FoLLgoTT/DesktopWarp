@@ -112,6 +112,61 @@ namespace
         CHECK(Near(i.x, 0.25) && Near(i.y, 0.75));
     }
 
+    // anamorphicFactor squeezes horizontally around the canvas center, after the warp.
+    void AnamorphicSqueeze()
+    {
+        WarpParams p;
+        p.anamorphicFactor = 4.0 / 3.0;
+        CHECK(!IsIdentity(p));
+
+        // full canvas: the desktop occupies the center 3/4 of the width, height unchanged
+        const Canvas full{ 3840, 2160, { 0, 0, 3840, 2160 } };
+        CHECK(Near(MapDesktopToSource(p, full, { 0.125, 0.3 }).x, 0.0));
+        CHECK(Near(MapDesktopToSource(p, full, { 0.875, 0.3 }).x, 1.0));
+        CHECK(Near(MapDesktopToSource(p, full, { 0.5, 0.3 }).x, 0.5));
+        CHECK(Near(MapDesktopToSource(p, full, { 0.25, 0.3 }).y, 0.3));
+
+        // the squeeze is centered on the native canvas, also with black bars
+        const Canvas pillarbox{ 3840, 2160, { 480, 0, 2880, 2160 } };
+        const Vec2 s = MapDesktopToSource(p, pillarbox, { 0.0, 0.5 });
+        CHECK(Near(s.x * 2880.0 + 480.0, (480.0 / 3840.0 - 0.5) * 4.0 / 3.0 * 3840.0 + 1920.0));
+
+        // applied after the warp, which stays relative to the native canvas
+        p.distortionFactorX = 0.05;
+        const Vec2 warped = MapOutputToSource(p, { 0.2, 0.1 });
+        const Vec2 squeezed = MapDesktopToSource(p, full, { 0.2, 0.1 });
+        CHECK(Near(squeezed.x, (warped.x - 0.5) * 4.0 / 3.0 + 0.5) && Near(squeezed.y, warped.y));
+    }
+
+    void ProcessList()
+    {
+        const auto names = ParseProcessList(L" mpc-hc64.exe, MPC-BE ,C:\\Tools\\player.EXE,, ");
+        CHECK(names.size() == 3);
+        if (names.size() == 3)
+        {
+            CHECK(names[0] == L"mpc-hc64.exe");
+            CHECK(names[1] == L"MPC-BE.exe");
+            CHECK(names[2] == L"player.EXE");
+        }
+        CHECK(ParseProcessList(L"").empty());
+
+        wchar_t dir[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, dir);
+        const std::wstring path = std::wstring(dir) + L"DesktopWarpProcessTest.ini";
+        DeleteFileW(path.c_str());
+        WritePrivateProfileStringW(L"Geometry", L"anamorphicFactor", L"1.33", path.c_str());
+        Config config;
+        std::wstring error;
+        CHECK(LoadConfig(path, config, error));
+        CHECK(Near(config.params.anamorphicFactor, 1.33));
+        CHECK(!config.settings.anamorphicOffProcesses.empty());  // key missing: default list (MPC-HC/BE)
+        WritePrivateProfileStringW(L"Settings", L"anamorphicOffProcesses", L"", path.c_str());
+        Config empty;
+        CHECK(LoadConfig(path, empty, error));
+        CHECK(empty.settings.anamorphicOffProcesses.empty());    // empty value: never switch off
+        DeleteFileW(path.c_str());
+    }
+
     // Values that would produce NaN in the formula (division by zero, pow(0, negative)) are rejected.
     void ConfigRejectsInvalidValues()
     {
@@ -130,6 +185,7 @@ namespace
         CHECK(!load(L"trapezBottom", L"-1"));
         CHECK(!load(L"distortionBowY", L"0"));
         CHECK(load(L"distortionFactorX", L"-0.2"));
+        CHECK(!load(L"anamorphicFactor", L"0"));
         DeleteFileW(path.c_str());
     }
 }
@@ -142,6 +198,8 @@ int main()
     BarrelCorrectionKeepsEdges();
     TrapezoidScalesRows();
     LinearityBlends();
+    AnamorphicSqueeze();
+    ProcessList();
     ConfigRejectsInvalidValues();
 
     if (g_failures == 0)

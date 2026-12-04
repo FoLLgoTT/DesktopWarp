@@ -17,7 +17,7 @@ struct WarpConstants
     float cursorMinX, cursorMinY, cursorMaxX, cursorMaxY;    // clipped cursor area in source texels
     float cursorOriginX, cursorOriginY, cursorInvTexX, cursorInvTexY;
     float canvasOriginX, canvasOriginY, canvasScaleX, canvasScaleY; // desktop area in normalized canvas coordinates
-    float canvasSizeX, canvasSizeY, padding0, padding1;               // canvas in pixels
+    float canvasSizeX, canvasSizeY, anamorphicFactor, padding0;       // canvas in pixels, lens stretch (1 = none)
 };
 static_assert(sizeof(WarpConstants) % 16 == 0);
 

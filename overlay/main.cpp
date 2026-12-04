@@ -37,7 +37,7 @@ namespace
             L"Controls: tray icon or hotkeys\n"
             L"  Ctrl+Alt+Shift+W  warp on/off           Ctrl+Alt+Shift+T  test pattern\n"
             L"  Ctrl+Alt+Shift+K  calibrate             Ctrl+Alt+Shift+Q  quit\n\n"
-            L"Parameters (as in the shader):\n";
+            L"Parameters (as in the shader, plus anamorphicFactor):\n";
         for (const auto& info : GetParamTable())
         {
             wchar_t line[96];

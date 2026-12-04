@@ -4,7 +4,7 @@
 #include <vector>
 
 // Geometry parameters, identical in name and meaning to the constants in
-// https://github.com/FoLLgoTT/Warping/blob/main/warping.hlsl
+// https://github.com/FoLLgoTT/Warping/blob/main/warping.hlsl (except anamorphicFactor, a DesktopWarp addition)
 struct WarpParams
 {
     double distortionFactorX = 0.0;    // higher = more curved distortion
@@ -16,6 +16,7 @@ struct WarpParams
     double trapezBottom = 1.0;         // trapezoid factor for the bottom (use values < 1.0 to avoid cutting the edges)
     double linearityCorrectionX = 1.0; // horizontal linearity for anamorphic lens
     double linearityCorrectionY = 1.0; // vertical linearity for anamorphic lens
+    double anamorphicFactor = 1.0;     // aspect ratio change of an anamorphic lens (e.g. 1.33), 1 = no lens
 };
 
 struct ParamInfo
@@ -60,6 +61,10 @@ struct Canvas
     Rect desktop{ 0.0, 0.0, 1.0, 1.0 };  // in canvas pixels
 };
 
-// Same as MapOutputToSource, but the warp is defined on the whole canvas: takes and returns normalized
-// desktop coordinates (0..1 = desktop area).
+// Squeezes the image horizontally around the canvas center by 1 / anamorphicFactor so that the lens, which
+// stretches it by anamorphicFactor, restores the original aspect ratio. Takes and returns canvas coordinates.
+Vec2 ApplyAnamorphic(double anamorphicFactor, Vec2 canvasPosition);
+
+// Same as MapOutputToSource followed by ApplyAnamorphic, but the warp is defined on the whole canvas: takes and
+// returns normalized desktop coordinates (0..1 = desktop area).
 Vec2 MapDesktopToSource(const WarpParams& params, const Canvas& canvas, Vec2 desktopOutput);
