@@ -178,3 +178,9 @@ Tests:
   coordinates. It checks the mapping against the CPU formula, the black border, canvas letterboxing/pillarboxing and the mouse pointer compositing.
 
 The shader parameters `widthNative`/`heightNative` are omitted. The native resolution of the monitor is always used (shader zoom = 1).
+
+## Releases
+
+Push a version tag matching the `project(... VERSION ...)` value in `CMakeLists.txt`, for example `v1.0.0`, to build
+and test the Windows setup and create a draft GitHub Release with the installer attached. Review and publish the
+draft release manually.
