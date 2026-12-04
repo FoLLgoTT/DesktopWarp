@@ -1,0 +1,74 @@
+cmake_minimum_required(VERSION 3.20)
+project(DesktopWarp VERSION 1.0.0 LANGUAGES CXX RC)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+	message(FATAL_ERROR "DesktopWarp must be built for x64.")
+endif()
+
+add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/W4> $<$<COMPILE_LANGUAGE:CXX>:/utf-8> $<$<COMPILE_LANGUAGE:CXX>:/permissive->)
+add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+
+# Shared: warp formula (CPU port) and INI handling
+add_library(warpcore STATIC src/WarpMath.cpp src/WarpMath.h src/Config.cpp src/Config.h)
+target_include_directories(warpcore PUBLIC src)
+
+# D3D11 port of warping.hlsl
+add_library(warpshader STATIC overlay/WarpShader.cpp overlay/WarpShader.h)
+target_include_directories(warpshader PUBLIC overlay)
+target_link_libraries(warpshader PUBLIC warpcore d3d11 d3dcompiler)
+
+# Capture based overlay, works with every GPU
+add_library(desktopwarp_app OBJECT
+	overlay/main.cpp
+	overlay/App.cpp overlay/App.h
+	overlay/Autostart.cpp overlay/Autostart.h
+	overlay/Overlay.cpp overlay/Overlay.h
+	overlay/Canvas.cpp overlay/Canvas.h
+	overlay/CursorHider.cpp overlay/CursorHider.h
+	overlay/Calibration.cpp overlay/Calibration.h
+	overlay/Log.cpp overlay/Log.h
+	res/DesktopWarp.rc res/resource.h)
+target_include_directories(desktopwarp_app PRIVATE res)
+target_link_libraries(desktopwarp_app PUBLIC warpshader dxgi dcomp magnification user32 gdi32 shell32 advapi32)
+
+add_executable(DesktopWarp WIN32)
+target_link_libraries(DesktopWarp PRIVATE desktopwarp_app)
+
+# Same program with uiAccess="true": its overlay can cover the Start menu, search and the taskbar while the Start
+# menu is open. Windows only starts it when it is signed with a trusted certificate and located in a secure folder
+# (Program Files), see tools/Install-UIAccess.ps1.
+add_executable(DesktopWarpUIA WIN32)
+target_link_libraries(DesktopWarpUIA PRIVATE desktopwarp_app)
+target_link_options(DesktopWarpUIA PRIVATE "/MANIFESTUAC:level='asInvoker' uiAccess='true'")
+
+# Setup (Inno Setup 6.3+): cmake --build build --target installer -> build/installer/DesktopWarp-Setup-<version>.exe
+set(_pf86 "ProgramFiles(x86)")
+find_program(ISCC_EXECUTABLE ISCC PATHS "$ENV{LOCALAPPDATA}/Programs/Inno Setup 6" "$ENV{${_pf86}}/Inno Setup 6" "$ENV{ProgramFiles}/Inno Setup 6")
+if(ISCC_EXECUTABLE)
+	add_custom_target(installer
+		COMMAND "${ISCC_EXECUTABLE}" /Q "/DAppVersion=${PROJECT_VERSION}" "/DBuildDir=$<TARGET_FILE_DIR:DesktopWarpUIA>"
+			"${CMAKE_CURRENT_SOURCE_DIR}/installer/DesktopWarp.iss"
+		DEPENDS DesktopWarpUIA
+		COMMENT "Building the setup with Inno Setup"
+		VERBATIM)
+else()
+	message(STATUS "Inno Setup (ISCC) not found, target 'installer' is not available.")
+endif()
+
+# Only seed the INI; never overwrite a calibrated copy next to the exe.
+add_custom_command(TARGET DesktopWarp POST_BUILD
+	COMMAND ${CMAKE_COMMAND} -DSRC="${CMAKE_CURRENT_SOURCE_DIR}/DesktopWarp.ini" -DDST="$<TARGET_FILE_DIR:DesktopWarp>/DesktopWarp.ini"
+		-P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CopyIfMissing.cmake")
+
+enable_testing()
+add_executable(WarpMathTests tests/WarpMathTests.cpp)
+target_link_libraries(WarpMathTests PRIVATE warpcore)
+add_test(NAME WarpMathTests COMMAND WarpMathTests)
+
+add_executable(WarpShaderTests tests/WarpShaderTests.cpp)
+target_link_libraries(WarpShaderTests PRIVATE warpshader)
+add_test(NAME WarpShaderTests COMMAND WarpShaderTests)

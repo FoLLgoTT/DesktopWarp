@@ -1,0 +1,276 @@
+// Renders the warp shader with the D3D11 software rasterizer (WARP) over a texture that encodes its own
+// coordinates and compares the result with the CPU port of the formula (MapOutputToSource).
+
+#include "../overlay/WarpShader.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+using Microsoft::WRL::ComPtr;
+
+namespace
+{
+    constexpr unsigned kWidth = 160;
+    constexpr unsigned kHeight = 90;
+
+    struct Gpu
+    {
+        ComPtr<ID3D11Device> device;
+        ComPtr<ID3D11DeviceContext> context;
+        WarpPass pass;
+        ComPtr<ID3D11ShaderResourceView> source;
+        ComPtr<ID3D11Texture2D> target;
+        ComPtr<ID3D11RenderTargetView> rtv;
+        ComPtr<ID3D11Texture2D> staging;
+    };
+
+    bool Setup(Gpu& gpu)
+    {
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION,
+                                     &gpu.device, nullptr, &gpu.context)))
+        {
+            std::printf("WARP device not available\n");
+            return false;
+        }
+        std::wstring error;
+        if (!gpu.pass.Init(gpu.device.Get(), error))
+        {
+            std::printf("%ls\n", error.c_str());
+            return false;
+        }
+
+        std::vector<float> texels(kWidth * kHeight * 4);
+        for (unsigned y = 0; y < kHeight; ++y)
+        {
+            for (unsigned x = 0; x < kWidth; ++x)
+            {
+                float* t = &texels[(y * kWidth + x) * 4];
+                t[0] = (x + 0.5f) / kWidth;
+                t[1] = (y + 0.5f) / kHeight;
+                t[2] = 1.0f;
+                t[3] = 1.0f;
+            }
+        }
+
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = kWidth;
+        desc.Height = kHeight;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const D3D11_SUBRESOURCE_DATA init{ texels.data(), kWidth * 16, 0 };
+        ComPtr<ID3D11Texture2D> sourceTex;
+        if (FAILED(gpu.device->CreateTexture2D(&desc, &init, &sourceTex)) ||
+            FAILED(gpu.device->CreateShaderResourceView(sourceTex.Get(), nullptr, &gpu.source)))
+            return false;
+
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+        if (FAILED(gpu.device->CreateTexture2D(&desc, nullptr, &gpu.target)) ||
+            FAILED(gpu.device->CreateRenderTargetView(gpu.target.Get(), nullptr, &gpu.rtv)))
+            return false;
+
+        desc.BindFlags = 0;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        return SUCCEEDED(gpu.device->CreateTexture2D(&desc, nullptr, &gpu.staging));
+    }
+
+    std::vector<float> Render(Gpu& gpu, const WarpConstants& constants)
+    {
+        gpu.pass.Draw(gpu.context.Get(), gpu.rtv.Get(), kWidth, kHeight, gpu.source.Get(), nullptr, nullptr, constants);
+        gpu.context->CopyResource(gpu.staging.Get(), gpu.target.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        std::vector<float> result(kWidth * kHeight * 4);
+        if (SUCCEEDED(gpu.context->Map(gpu.staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+        {
+            for (unsigned y = 0; y < kHeight; ++y)
+                std::memcpy(&result[y * kWidth * 4], static_cast<const char*>(mapped.pData) + y * mapped.RowPitch, kWidth * 16);
+            gpu.context->Unmap(gpu.staging.Get(), 0);
+        }
+        return result;
+    }
+
+    // Returns the number of mismatching pixels.
+    int Compare(Gpu& gpu, const char* name, const WarpParams& params, const Canvas* canvas = nullptr)
+    {
+        const Canvas full{ kWidth, kHeight, { 0, 0, kWidth, kHeight } };
+        if (!canvas)
+            canvas = &full;
+        WarpConstants constants = MakeWarpConstants(params, kWidth, kHeight);
+        SetCanvas(constants, *canvas);
+        const auto image = Render(gpu, constants);
+        int mismatches = 0;
+        int checkedInside = 0;
+        int checkedOutside = 0;
+        double maxError = 0.0;
+        const double margin = 3.0;
+
+        for (unsigned y = 0; y < kHeight; ++y)
+        {
+            for (unsigned x = 0; x < kWidth; ++x)
+            {
+                const Vec2 src = MapDesktopToSource(params, *canvas, { (x + 0.5) / kWidth, (y + 0.5) / kHeight });
+                const double sx = src.x * kWidth;
+                const double sy = src.y * kHeight;
+                const float* px = &image[(y * kWidth + x) * 4];
+
+                if (sx > margin && sx < kWidth - margin && sy > margin && sy < kHeight - margin)
+                {
+                    ++checkedInside;
+                    const double ex = std::abs(px[0] * kWidth - sx);
+                    const double ey = std::abs(px[1] * kHeight - sy);
+                    maxError = std::max({ maxError, ex, ey });
+                    if (ex > 0.25 || ey > 0.25 || std::abs(px[2] - 1.0f) > 1e-3f)
+                        ++mismatches;
+                }
+                else if (sx < -margin || sx > kWidth + margin || sy < -margin || sy > kHeight + margin)
+                {
+                    ++checkedOutside;
+                    if (px[0] != 0.0f || px[1] != 0.0f || px[2] != 0.0f)
+                        ++mismatches;
+                }
+            }
+        }
+
+        std::printf("%-14s inside %5d outside %5d  max error %.3f texel  -> %s\n", name, checkedInside, checkedOutside,
+                    maxError, mismatches == 0 ? "ok" : "FAILED");
+        return mismatches;
+    }
+    // Cursor 4x4 at texel (10,20): left half opaque color c (k = 0), right half inverts the background (k = -1, c = 1).
+    int CursorTest(Gpu& gpu)
+    {
+        uint8_t color[4 * 4 * 4];
+        int8_t factor[4 * 4 * 4];
+        for (int y = 0; y < 4; ++y)
+        {
+            for (int x = 0; x < 4; ++x)
+            {
+                uint8_t* c = &color[(y * 4 + x) * 4];  // BGRA
+                int8_t* k = &factor[(y * 4 + x) * 4];   // RGBA
+                const bool invert = x >= 2;
+                c[0] = invert ? 255 : 192;
+                c[1] = invert ? 255 : 128;
+                c[2] = invert ? 255 : 64;
+                c[3] = 255;
+                k[0] = k[1] = k[2] = invert ? -127 : 0;
+                k[3] = 127;
+            }
+        }
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = desc.Height = 4;
+        desc.MipLevels = desc.ArraySize = 1;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_IMMUTABLE;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        ComPtr<ID3D11Texture2D> colorTex, factorTex;
+        ComPtr<ID3D11ShaderResourceView> colorView, factorView;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        D3D11_SUBRESOURCE_DATA data{ color, 16, 0 };
+        gpu.device->CreateTexture2D(&desc, &data, &colorTex);
+        desc.Format = DXGI_FORMAT_R8G8B8A8_SNORM;
+        data.pSysMem = factor;
+        gpu.device->CreateTexture2D(&desc, &data, &factorTex);
+        gpu.device->CreateShaderResourceView(colorTex.Get(), nullptr, &colorView);
+        gpu.device->CreateShaderResourceView(factorTex.Get(), nullptr, &factorView);
+
+        WarpConstants c = MakeWarpConstants(WarpParams{}, kWidth, kHeight);
+        c.cursorEnabled = 1.0f;
+        c.cursorOriginX = c.cursorMinX = 10.0f;
+        c.cursorOriginY = c.cursorMinY = 20.0f;
+        c.cursorMaxX = 14.0f;
+        c.cursorMaxY = 24.0f;
+        c.cursorInvTexX = c.cursorInvTexY = 0.25f;
+        gpu.pass.Draw(gpu.context.Get(), gpu.rtv.Get(), kWidth, kHeight, gpu.source.Get(), colorView.Get(), factorView.Get(), c);
+        gpu.context->CopyResource(gpu.staging.Get(), gpu.target.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(gpu.context->Map(gpu.staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+            return 1;
+        auto pixel = [&](unsigned x, unsigned y) {
+            return reinterpret_cast<const float*>(static_cast<const char*>(mapped.pData) + y * mapped.RowPitch) + x * 4;
+        };
+        int failures = 0;
+        const float* opaque = pixel(11, 21);
+        if (std::abs(opaque[0] - 64 / 255.0f) > 0.01f || std::abs(opaque[1] - 128 / 255.0f) > 0.01f || std::abs(opaque[2] - 192 / 255.0f) > 0.01f)
+            ++failures;
+        const float* inverted = pixel(12, 22);
+        const float bgX = 12.5f / kWidth, bgY = 22.5f / kHeight;
+        if (std::abs(inverted[0] - (1.0f - bgX)) > 0.01f || std::abs(inverted[1] - (1.0f - bgY)) > 0.01f || std::abs(inverted[2]) > 0.01f)
+            ++failures;
+        const float* outside = pixel(14, 22);
+        if (std::abs(outside[0] - 14.5f / kWidth) > 1e-4f || std::abs(outside[1] - bgY) > 1e-4f)
+            ++failures;
+        gpu.context->Unmap(gpu.staging.Get(), 0);
+        std::printf("cursor         -> %s\n", failures == 0 ? "ok" : "FAILED");
+        return failures;
+    }
+}
+
+int main()
+{
+    Gpu gpu;
+    if (!Setup(gpu))
+        return 1;
+
+    int failures = 0;
+
+    WarpParams identity;
+    failures += Compare(gpu, "identity", identity);
+
+    WarpParams curved;
+    curved.distortionFactorX = 0.1;
+    curved.distortionFactorY = 0.05;
+    curved.distortionBowY = 1.3;
+    failures += Compare(gpu, "curved", curved);
+
+    WarpParams barrel;
+    barrel.distortionFactorX = -0.08;
+    barrel.distortionFactorY = -0.04;
+    barrel.distortionCenterX = 0.7;
+    failures += Compare(gpu, "barrel", barrel);
+
+    WarpParams trapezoid;
+    trapezoid.trapezTop = 0.85;
+    trapezoid.trapezBottom = 0.95;
+    failures += Compare(gpu, "trapezoid", trapezoid);
+
+    WarpParams linearity;
+    linearity.linearityCorrectionX = 0.7;
+    linearity.linearityCorrectionY = 0.8;
+    failures += Compare(gpu, "linearity", linearity);
+
+    WarpParams combined;
+    combined.distortionFactorX = 0.06;
+    combined.distortionCenterY = 1.4;
+    combined.distortionFactorY = 0.03;
+    combined.trapezTop = 0.9;
+    combined.linearityCorrectionX = 0.85;
+    failures += Compare(gpu, "combined", combined);
+
+    // desktop smaller than the canvas without scaling (black bars), warp defined on the canvas
+    const Canvas letterbox{ kWidth, 120, { 0, 15, kWidth, kHeight } };
+    failures += Compare(gpu, "letterbox", curved, &letterbox);
+    failures += Compare(gpu, "letterbox-mix", combined, &letterbox);
+    const Canvas pillarbox{ 200, kHeight, { 20, 0, kWidth, kHeight } };
+    failures += Compare(gpu, "pillarbox", trapezoid, &pillarbox);
+    failures += Compare(gpu, "pillar-ident", identity, &pillarbox);
+    failures += CursorTest(gpu);
+
+    // solid color mode used by the self test
+    WarpConstants solid = MakeWarpConstants(identity, kWidth, kHeight);
+    solid.solidColor = 1.0f;
+    const auto magenta = Render(gpu, solid);
+    if (magenta[0] != 1.0f || magenta[1] != 0.0f || magenta[2] != 1.0f)
+    {
+        std::printf("solid color    -> FAILED\n");
+        ++failures;
+    }
+
+    std::printf(failures == 0 ? "All shader tests passed.\n" : "Shader tests FAILED.\n");
+    return failures == 0 ? 0 : 1;
+}

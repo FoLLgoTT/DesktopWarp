@@ -1,0 +1,119 @@
+#include "Config.h"
+
+#include <Windows.h>
+
+#include <cmath>
+#include <cstdio>
+#include <cwchar>
+#include <filesystem>
+
+namespace
+{
+    const wchar_t* kGeometrySection = L"Geometry";
+    const wchar_t* kSettingsSection = L"Settings";
+
+    std::wstring ReadString(const std::wstring& path, const wchar_t* section, const wchar_t* key)
+    {
+        wchar_t buffer[512] = {};
+        GetPrivateProfileStringW(section, key, L"", buffer, static_cast<DWORD>(std::size(buffer)), path.c_str());
+        std::wstring value = buffer;
+        const auto comment = value.find_first_of(L";#");
+        if (comment != std::wstring::npos)
+            value.erase(comment);
+        while (!value.empty() && iswspace(value.back()))
+            value.pop_back();
+        return value;
+    }
+
+    std::wstring FormatNumber(double value)
+    {
+        wchar_t text[64];
+        swprintf_s(text, L"%.6g", value);
+        return text;
+    }
+}
+
+std::wstring DefaultConfigPath()
+{
+    wchar_t exe[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    const std::filesystem::path exeDir = std::filesystem::path(exe).parent_path();
+    const std::filesystem::path local = exeDir / L"DesktopWarp.ini";
+
+    // An installation in Program Files (required for UIAccess) is read-only for the user: use %APPDATA% instead
+    // and seed it with the INI next to the exe.
+    const HANDLE probe = CreateFileW((exeDir / L"DesktopWarp.write-test").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                     FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (probe != INVALID_HANDLE_VALUE)
+    {
+        CloseHandle(probe);
+        return local.wstring();
+    }
+    wchar_t appData[MAX_PATH] = {};
+    const DWORD length = GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH)
+        return local.wstring();
+    const std::filesystem::path dir = std::filesystem::path(appData) / L"DesktopWarp";
+    const std::filesystem::path roaming = dir / L"DesktopWarp.ini";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (!std::filesystem::exists(roaming, ec) && std::filesystem::exists(local, ec))
+        std::filesystem::copy_file(local, roaming, ec);
+    return roaming.wstring();
+}
+
+bool ParseDouble(const std::wstring& text, double& value)
+{
+    if (text.empty())
+        return false;
+    wchar_t* end = nullptr;
+    value = wcstod(text.c_str(), &end);
+    while (end && iswspace(*end))
+        ++end;
+    return end && *end == L'\0' && std::isfinite(value);
+}
+
+bool LoadConfig(const std::wstring& path, Config& config, std::wstring& error)
+{
+    const std::wstring fullPath = std::filesystem::absolute(path).wstring();
+    if (!std::filesystem::exists(fullPath))
+    {
+        error = L"Configuration file not found: " + fullPath;
+        return false;
+    }
+
+    for (const auto& info : GetParamTable())
+    {
+        const std::wstring text = ReadString(fullPath, kGeometrySection, info.name);
+        if (text.empty())
+            continue;
+        if (!ParseDouble(text, config.params.*info.member) || config.params.*info.member < info.minimum)
+        {
+            error = L"Invalid value for " + std::wstring(info.name) + L": " + text;
+            if (std::isfinite(info.minimum))
+                error += L" (minimum " + FormatNumber(info.minimum) + L")";
+            return false;
+        }
+    }
+
+    Settings& s = config.settings;
+    if (auto v = ReadString(fullPath, kSettingsSection, L"display"); !v.empty())
+        s.display = v;
+    if (auto v = ReadString(fullPath, kSettingsSection, L"canvas"); !v.empty())
+        s.canvas = v;
+    return true;
+}
+
+bool SaveParams(const std::wstring& path, const WarpParams& params, std::wstring& error)
+{
+    const std::wstring fullPath = std::filesystem::absolute(path).wstring();
+    for (const auto& info : GetParamTable())
+    {
+        if (!WritePrivateProfileStringW(kGeometrySection, info.name, FormatNumber(params.*info.member).c_str(), fullPath.c_str()))
+        {
+            error = L"Could not write: " + fullPath;
+            return false;
+        }
+    }
+    return true;
+}

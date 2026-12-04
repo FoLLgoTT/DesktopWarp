@@ -1,0 +1,49 @@
+# Build output (command line: build/, Visual Studio CMake: out/)
+build/
+out/
+cmake-build-*/
+CMakeUserPresets.json
+
+# Visual Studio / VS Code / ReSharper
+.vs/
+.vscode/
+*.user
+*.suo
+*.sdf
+*.opensdf
+*.VC.db
+*.VC.opendb
+*.aps
+*.sln.docstates
+*.DotSettings.user
+
+# Compiler and linker artifacts outside the build folder
+*.obj
+*.pdb
+*.ilk
+*.idb
+*.ipdb
+*.iobj
+*.exp
+*.lib
+*.res
+*.exe
+*.dll
+
+# Diagnostics: --log and --snapshot output
+*.log
+*.bmp
+
+# Code signing material must never be committed
+*.pfx
+*.p12
+*.cer
+*.pvk
+*.snk
+
+# OS
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.DS_Store
