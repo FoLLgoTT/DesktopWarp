@@ -1,0 +1,49 @@
+name: Build and draft release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Inno Setup
+        run: choco install innosetup --yes --no-progress
+
+      - name: Verify release tag
+        shell: pwsh
+        run: |
+          $projectVersion = (Select-String -Path CMakeLists.txt -Pattern '^project\(DesktopWarp VERSION ([0-9]+\.[0-9]+\.[0-9]+)' |
+            ForEach-Object { $_.Matches[0].Groups[1].Value })
+          if (-not $projectVersion) {
+            throw "Could not read DesktopWarp version from CMakeLists.txt."
+          }
+          if ($env:GITHUB_REF_NAME -ne "v$projectVersion") {
+            throw "Tag $env:GITHUB_REF_NAME does not match project version v$projectVersion."
+          }
+          "PROJECT_VERSION=$projectVersion" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Configure
+        run: cmake -S . -B build -A x64
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Build setup
+        run: cmake --build build --config Release --target installer
+
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$env:GITHUB_REF_NAME" "build/Release/installer/DesktopWarp-Setup-$($env:PROJECT_VERSION).exe" --draft --verify-tag --generate-notes
