@@ -26,6 +26,9 @@ struct ParamInfo
     double defaultValue;
     double step;
     double minimum; // smaller values would divide by zero or raise 0 to a negative power in the formula
+    const wchar_t* label;  // readable name for the calibration display
+    double barMinimum;     // usual range, shown as the bar of the calibration display (values outside are allowed)
+    double barMaximum;
 };
 
 const std::vector<ParamInfo>& GetParamTable();

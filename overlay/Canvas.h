@@ -13,3 +13,6 @@ bool DetectCanvas(const std::wstring& gdiName, unsigned desktopWidth, unsigned d
                   Canvas& canvas, std::wstring& description, std::wstring& error);
 
 bool IsValidCanvasSetting(const std::wstring& setting);
+
+// "SDR content brightness" of an HDR display as scRGB value of SDR white (1.0 = 80 nits), 1.0 if unknown.
+double QuerySdrWhiteLevel(const std::wstring& gdiName);

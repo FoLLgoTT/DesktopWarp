@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Osd.h"
 #include "WarpShader.h"
 
 #include <Windows.h>
@@ -40,7 +41,8 @@ public:
     Overlay(const Overlay&) = delete;
     Overlay& operator=(const Overlay&) = delete;
 
-    bool Init(const OutputInfo& output, std::wstring& error);
+    // allowHdr: capture and output an HDR desktop as linear scRGB (FP16); otherwise Windows delivers it tone mapped to 8 bit.
+    bool Init(const OutputInfo& output, bool allowHdr, std::wstring& error);
 
     // Waits up to waitMs for a new desktop frame, then renders and presents if anything changed.
     Status Tick(const WarpParams& params, bool testPattern, unsigned waitMs, std::wstring& error);
@@ -54,6 +56,14 @@ public:
     bool Visible() const { return m_visible; }
     void SetCanvas(const Canvas& canvas) { m_canvas = canvas; }
     const Canvas& GetCanvas() const { return m_canvas; }
+    bool Hdr() const { return m_hdr; }
+    bool HdrDesktop() const { return m_hdrDesktop; }  // the display is in HDR mode (also when captured in 8 bit)
+    void SetSdrWhite(double sdrWhite) { m_sdrWhite = static_cast<float>(sdrWhite); }
+    void SetAntiAliasing(bool enabled) { m_antiAliasing = enabled; }
+
+    // On-screen display (calibration), drawn into the desktop image before the warp. Empty = hidden.
+    // position: 0 = center, 1 = top, 2 = bottom.
+    void SetOsd(const std::vector<OsdLine>& lines, int position);
     unsigned Width() const { return m_width; }
     unsigned Height() const { return m_height; }
     bool CursorInside() const { return m_cursorInside; }
@@ -74,7 +84,7 @@ private:
 
     bool CreateWindowAndSwapChain(std::wstring& error);
     Status Capture(unsigned waitMs, bool& changed, std::wstring& error);
-    bool CopyFrame(IDXGIResource* resource, std::wstring& error);
+    Status CopyFrame(IDXGIResource* resource, std::wstring& error);
     bool UpdateCursor();
     const CursorImage* GetCursorImage(HCURSOR cursor);
     Status RenderAndPresent(const WarpConstants& constants, std::wstring& error);
@@ -84,6 +94,10 @@ private:
     unsigned m_width = 0;
     unsigned m_height = 0;
     Canvas m_canvas;
+    bool m_hdr = false;          // capture and swap chain are FP16 scRGB
+    bool m_hdrDesktop = false;
+    float m_sdrWhite = 1.0f;
+    bool m_antiAliasing = true;
 
     Microsoft::WRL::ComPtr<ID3D11Device> m_device;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> m_context;
@@ -96,6 +110,13 @@ private:
     Microsoft::WRL::ComPtr<IDCompositionTarget> m_dcompTarget;
     Microsoft::WRL::ComPtr<IDCompositionVisual> m_dcompVisual;
     WarpPass m_pass;
+
+    OsdText m_osd;
+    bool m_osdAvailable = false;      // Direct2D/DirectWrite initialized
+    std::vector<OsdLine> m_osdLines;
+    int m_osdPosition = 0;
+    bool m_osdDirty = false;          // lines or position changed: render the texture again
+    bool m_osdVisible = false;        // texture valid and shown
 
     HWND m_hwnd = nullptr;
     bool m_visible = false;

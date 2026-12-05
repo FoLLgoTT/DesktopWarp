@@ -110,6 +110,30 @@ bool IsValidCanvasSetting(const std::wstring& setting)
     return setting.empty() || _wcsicmp(setting.c_str(), L"auto") == 0 || _wcsicmp(setting.c_str(), L"desktop") == 0 || ParseSize(setting, w, h);
 }
 
+double QuerySdrWhiteLevel(const std::wstring& gdiName)
+{
+    UINT32 pathCount = 0, modeCount = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS)
+        return 1.0;
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr) != ERROR_SUCCESS)
+        return 1.0;
+    for (UINT32 i = 0; i < pathCount; ++i)
+    {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+        source.header = { DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(source), paths[i].sourceInfo.adapterId, paths[i].sourceInfo.id };
+        if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS || _wcsicmp(source.viewGdiDeviceName, gdiName.c_str()) != 0)
+            continue;
+        DISPLAYCONFIG_SDR_WHITE_LEVEL white{};
+        white.header = { DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, sizeof(white), paths[i].targetInfo.adapterId, paths[i].targetInfo.id };
+        if (DisplayConfigGetDeviceInfo(&white.header) == ERROR_SUCCESS && white.SDRWhiteLevel > 0)
+            return white.SDRWhiteLevel / 1000.0;  // 1000 = 80 nits = scRGB 1.0
+        return 1.0;
+    }
+    return 1.0;
+}
+
 bool DetectCanvas(const std::wstring& gdiName, unsigned desktopWidth, unsigned desktopHeight, const std::wstring& setting,
                   Canvas& canvas, std::wstring& description, std::wstring& error)
 {

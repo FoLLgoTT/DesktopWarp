@@ -17,9 +17,26 @@ add_library(warpcore STATIC src/WarpMath.cpp src/WarpMath.h src/Config.cpp src/C
 target_include_directories(warpcore PUBLIC src)
 
 # D3D11 port of warping.hlsl
-add_library(warpshader STATIC overlay/WarpShader.cpp overlay/WarpShader.h)
-target_include_directories(warpshader PUBLIC overlay)
-target_link_libraries(warpshader PUBLIC warpcore d3d11 d3dcompiler)
+# Compiled at build time: compiling at runtime takes seconds because of the unrolled filter variants.
+set(_pf86 "ProgramFiles(x86)")
+file(GLOB _sdkBinDirs "$ENV{${_pf86}}/Windows Kits/10/bin/10.*/x64")
+list(SORT _sdkBinDirs COMPARE NATURAL ORDER DESCENDING)
+find_program(FXC_EXECUTABLE fxc HINTS "$ENV{WindowsSdkVerBinPath}x64" ${_sdkBinDirs} REQUIRED)
+set(WARP_HLSL "${CMAKE_CURRENT_SOURCE_DIR}/overlay/Warp.hlsl")
+set(WARP_SHADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
+add_custom_command(
+	OUTPUT "${WARP_SHADER_DIR}/WarpVS.h" "${WARP_SHADER_DIR}/WarpPS.h"
+	COMMAND ${CMAKE_COMMAND} -E make_directory "${WARP_SHADER_DIR}"
+	COMMAND "${FXC_EXECUTABLE}" /nologo /T vs_5_0 /E VSMain /O3 /Vn kWarpVS /Fh "${WARP_SHADER_DIR}/WarpVS.h" "${WARP_HLSL}"
+	COMMAND "${FXC_EXECUTABLE}" /nologo /T ps_5_0 /E PSMain /O3 /Vn kWarpPS /Fh "${WARP_SHADER_DIR}/WarpPS.h" "${WARP_HLSL}"
+	DEPENDS "${WARP_HLSL}"
+	COMMENT "Compiling Warp.hlsl"
+	VERBATIM)
+set_source_files_properties(overlay/Warp.hlsl PROPERTIES HEADER_FILE_ONLY TRUE)  # not compiled by the Visual Studio generator
+add_library(warpshader STATIC overlay/WarpShader.cpp overlay/WarpShader.h overlay/Warp.hlsl
+	"${WARP_SHADER_DIR}/WarpVS.h" "${WARP_SHADER_DIR}/WarpPS.h")
+target_include_directories(warpshader PUBLIC overlay PRIVATE "${WARP_SHADER_DIR}")
+target_link_libraries(warpshader PUBLIC warpcore d3d11)
 
 # Capture based overlay, works with every GPU
 add_library(desktopwarp_app OBJECT
@@ -30,10 +47,11 @@ add_library(desktopwarp_app OBJECT
 	overlay/Canvas.cpp overlay/Canvas.h
 	overlay/CursorHider.cpp overlay/CursorHider.h
 	overlay/Calibration.cpp overlay/Calibration.h
+	overlay/Osd.cpp overlay/Osd.h
 	overlay/Log.cpp overlay/Log.h
 	res/DesktopWarp.rc res/resource.h)
 target_include_directories(desktopwarp_app PRIVATE res)
-target_link_libraries(desktopwarp_app PUBLIC warpshader dxgi dcomp magnification user32 gdi32 shell32 advapi32)
+target_link_libraries(desktopwarp_app PUBLIC warpshader dxgi dcomp d2d1 dwrite magnification user32 gdi32 shell32 advapi32)
 
 add_executable(DesktopWarp WIN32)
 target_link_libraries(DesktopWarp PRIVATE desktopwarp_app)
@@ -46,7 +64,6 @@ target_link_libraries(DesktopWarpUIA PRIVATE desktopwarp_app)
 target_link_options(DesktopWarpUIA PRIVATE "/MANIFESTUAC:level='asInvoker' uiAccess='true'")
 
 # Setup (Inno Setup 6.3+): cmake --build build --target installer -> build/installer/DesktopWarp-Setup-<version>.exe
-set(_pf86 "ProgramFiles(x86)")
 find_program(ISCC_EXECUTABLE ISCC PATHS "$ENV{LOCALAPPDATA}/Programs/Inno Setup 6" "$ENV{${_pf86}}/Inno Setup 6" "$ENV{ProgramFiles}/Inno Setup 6")
 if(ISCC_EXECUTABLE)
 	add_custom_target(installer
