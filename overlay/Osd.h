@@ -38,8 +38,9 @@ class OsdText
 public:
     bool Init(ID3D11Device* device, std::wstring& error);
 
-    // Renders the rows with the given font height in pixels. Returns false on error; the texture is then invalid.
-    bool Render(const std::vector<OsdLine>& lines, float fontSize, std::wstring& error);
+    // Renders the rows with the given font height in pixels. xScale scales the panel horizontally (1 / factor of an
+    // anamorphic lens that stretches it back). Returns false on error; the texture is then invalid.
+    bool Render(const std::vector<OsdLine>& lines, float fontSize, float xScale, std::wstring& error);
 
     ID3D11ShaderResourceView* View() const { return m_view.Get(); }
     unsigned Width() const { return m_width; }

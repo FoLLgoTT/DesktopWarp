@@ -62,7 +62,7 @@ bool OsdText::CreateTarget(unsigned width, unsigned height, std::wstring& error)
     return true;
 }
 
-bool OsdText::Render(const std::vector<OsdLine>& lines, float fontSize, std::wstring& error)
+bool OsdText::Render(const std::vector<OsdLine>& lines, float fontSize, float xScale, std::wstring& error)
 {
     if (!m_d2d)
     {
@@ -154,9 +154,12 @@ bool OsdText::Render(const std::vector<OsdLine>& lines, float fontSize, std::wst
             return false;
         }
     }
+    // layout size (drawing coordinates) and texture size (squeezed by xScale)
+    xScale = std::clamp(xScale, 0.1f, 4.0f);
     const unsigned width = static_cast<unsigned>(std::ceil(contentWidth + 2.0f * padding));
     const unsigned height = static_cast<unsigned>(std::ceil(contentHeight + 2.0f * padding));
-    if ((width != m_width || height != m_height || !m_target) && !CreateTarget(width, height, error))
+    const unsigned textureWidth = std::max(1u, static_cast<unsigned>(std::ceil(width * xScale)));
+    if ((textureWidth != m_width || height != m_height || !m_target) && !CreateTarget(textureWidth, height, error))
         return false;
 
     ComPtr<ID2D1SolidColorBrush> panel, border, text, title, hint, highlight, barBack, barFill, barFillSelected, value;
@@ -178,6 +181,7 @@ bool OsdText::Render(const std::vector<OsdLine>& lines, float fontSize, std::wst
 
     m_target->BeginDraw();
     m_target->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    m_target->SetTransform(D2D1::Matrix3x2F::Scale(static_cast<float>(textureWidth) / width, 1.0f));
     const float stroke = std::max(1.0f, std::round(fontSize / 14.0f));
     const D2D1_ROUNDED_RECT box{ D2D1::RectF(stroke, stroke, width - stroke, height - stroke), padding * 0.5f, padding * 0.5f };
     m_target->FillRoundedRectangle(box, panel.Get());

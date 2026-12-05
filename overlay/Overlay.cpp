@@ -687,6 +687,16 @@ Overlay::Status Overlay::Tick(const WarpParams& params, const OverlayView& view,
 
     const bool cursorChanged = UpdateCursor();
 
+    // The shader squeezes the desktop (and the OSD in it) for an anamorphic lens, but not the test patterns. With a test
+    // pattern the panel is squeezed when it is drawn, so that it does not appear stretched through the lens.
+    const float osdScale = view.testPattern != kPatternOff && params.anamorphicFactor > 0.0
+                               ? static_cast<float>(1.0 / params.anamorphicFactor)
+                               : 1.0f;
+    if (osdScale != m_osdScale)
+    {
+        m_osdScale = osdScale;
+        m_osdDirty = true;
+    }
     const bool osdChanged = m_osdDirty;
     if (m_osdDirty)
     {
@@ -696,7 +706,7 @@ Overlay::Status Overlay::Tick(const WarpParams& params, const OverlayView& view,
         {
             std::wstring osdError;
             const float fontSize = std::max(12.0f, std::round(m_height / 80.0f));
-            m_osdVisible = m_osd.Render(m_osdLines, fontSize, osdError);
+            m_osdVisible = m_osd.Render(m_osdLines, fontSize, m_osdScale, osdError);
             if (!m_osdVisible)
                 Log(L"On-screen display: " + osdError);
         }

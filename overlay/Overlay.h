@@ -126,6 +126,7 @@ private:
     int m_osdPosition = 0;
     bool m_osdDirty = false;          // lines or position changed: render the texture again
     bool m_osdVisible = false;        // texture valid and shown
+    float m_osdScale = 1.0f;          // horizontal scale of the panel (squeezed for the lens with a test pattern)
 
     HWND m_hwnd = nullptr;
     bool m_visible = false;
