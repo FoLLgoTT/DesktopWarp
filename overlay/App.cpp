@@ -74,16 +74,6 @@ namespace
         return true;
     }
 
-    bool SameParams(const WarpParams& a, const WarpParams& b)
-    {
-        for (const auto& info : GetParamTable())
-        {
-            if (a.*info.member != b.*info.member)
-                return false;
-        }
-        return true;
-    }
-
     // Returns the first running program from names (normalized "name.exe"), or an empty string.
     std::wstring FindRunningProcess(const std::vector<std::wstring>& names)
     {
@@ -142,7 +132,7 @@ namespace
         void CloseMenu();
         void Execute(UINT command);
         void ToggleEnabled();
-        void ToggleTestPattern();
+        void ToggleTestPattern(bool cycle);  // cycle: through all patterns (hotkey), otherwise off/geometry (menu)
         void StartCalibration();
 
         int RunSelfTest();
@@ -161,6 +151,7 @@ namespace
         std::vector<std::wstring> m_anamorphicOffProcesses;
         bool m_allowHdr = true;
         bool m_antiAliasing = true;
+        bool m_calibrationBlocksAllKeys = true;
         double m_sdrWhite = 0.0;  // last logged SDR white level, 0 = none yet
         std::wstring m_hdrInfo;   // shown in the tray tip and the calibration display
         std::wstring m_anamorphicPausedBy;
@@ -229,7 +220,7 @@ namespace
                 Execute(IDM_TOGGLE);
                 break;
             case HK_TESTPATTERN:
-                Execute(IDM_TESTPATTERN);
+                ToggleTestPattern(true);
                 break;
             case HK_CALIBRATE:
                 Execute(IDM_CALIBRATE);
@@ -318,6 +309,7 @@ namespace
             m_rebuild = true;  // the capture format is chosen when the overlay is created
         m_allowHdr = config.settings.hdr;
         m_antiAliasing = config.settings.antiAliasing;
+        m_calibrationBlocksAllKeys = config.settings.calibrationBlocksAllKeys;
         m_nextProcessCheck = 0;
 
         bool keptCalibration = false;
@@ -505,6 +497,10 @@ namespace
     {
         m_cursorHider.SetHidden(false);
         m_overlay.reset();
+        {
+            std::lock_guard lock(m_state.mutex);
+            m_state.overlayActive = false;
+        }
         if (!m_hdrInfo.empty())
         {
             m_hdrInfo.clear();
@@ -573,7 +569,7 @@ namespace
         {
             std::lock_guard lock(m_state.mutex);
             enabled = m_state.enabled;
-            testPattern = m_state.testPattern;
+            testPattern = m_state.testPattern != kPatternOff;
         }
         const bool calibrating = m_calibration != nullptr;
         const bool autostart = IsAutostartEnabled();
@@ -632,7 +628,7 @@ namespace
             ToggleEnabled();
             break;
         case IDM_TESTPATTERN:
-            ToggleTestPattern();
+            ToggleTestPattern(false);
             break;
         case IDM_CALIBRATE:
             StartCalibration();
@@ -679,10 +675,13 @@ namespace
         ++m_state.version;
     }
 
-    void App::ToggleTestPattern()
+    void App::ToggleTestPattern(bool cycle)
     {
         std::lock_guard lock(m_state.mutex);
-        m_state.testPattern = !m_state.testPattern;
+        if (cycle)
+            m_state.testPattern = (m_state.testPattern + 1) % kPatternCount;
+        else
+            m_state.testPattern = m_state.testPattern != kPatternOff ? kPatternOff : kPatternGeometry;
         ++m_state.version;
     }
 
@@ -691,7 +690,7 @@ namespace
         if (m_calibration)
             return;
         const std::wstring display = m_overlay ? m_overlay->Output().deviceName : (m_displaySpec.empty() ? L"(automatic)" : m_displaySpec);
-        m_calibration = std::make_unique<Calibration>(m_state, m_options.configPath, display);
+        m_calibration = std::make_unique<Calibration>(m_state, m_options.configPath, display, m_calibrationBlocksAllKeys);
         std::wstring error;
         if (!m_calibration->Start(error))
         {
@@ -825,14 +824,18 @@ namespace
             CheckConfigChanged();
 
             WarpParams params;
-            bool enabled, testPattern;
+            bool enabled;
+            OverlayView view;
             std::vector<OsdLine> osd;
             int osdPosition;
             {
                 std::lock_guard lock(m_state.mutex);
                 params = m_state.params;
                 enabled = m_state.enabled;
-                testPattern = m_state.testPattern;
+                view.testPattern = m_state.testPattern;
+                view.crosshair = m_state.crosshair;
+                view.gridMarkers = m_state.gridMarkers;
+                view.gridSelected = m_state.gridSelected;
                 osd = m_state.osd;
                 osdPosition = m_state.osdPosition;
             }
@@ -883,7 +886,18 @@ namespace
             std::wstring error;
             m_overlay->SetAntiAliasing(m_antiAliasing);
             m_overlay->SetOsd(osd, osdPosition);
-            const Overlay::Status status = m_overlay->Tick(params, testPattern, 8, error);
+            if (m_calibration)
+            {
+                // what is rendered, for the mouse in the grid calibration (the test pattern is not squeezed by the lens)
+                std::lock_guard lock(m_state.mutex);
+                m_state.overlayActive = true;
+                m_state.rendered = params;
+                if (view.testPattern != kPatternOff)
+                    m_state.rendered.anamorphicFactor = 1.0;
+                m_state.canvas = m_overlay->GetCanvas();
+                m_state.output = m_overlay->Output().rect;
+            }
+            const Overlay::Status status = m_overlay->Tick(params, view, 8, error);
             if (status != Overlay::Status::Ok)
             {
                 LogError(error);

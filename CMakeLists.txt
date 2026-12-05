@@ -1,6 +1,14 @@
 cmake_minimum_required(VERSION 3.20)
 project(DesktopWarp VERSION 1.0.1 LANGUAGES CXX RC)
 
+# Ninja reads the header dependencies from the /showIncludes output of cl, whose prefix depends on the UI language
+# ("Note: including file:", "Hinweis: Einlesen der Datei:", ...). It is detected once at configure time, so a build
+# from a shell with a different language silently loses all header dependencies. Always run cl in English instead.
+if(MSVC AND CMAKE_GENERATOR MATCHES "Ninja")
+	set(CMAKE_CXX_COMPILER_LAUNCHER "${CMAKE_COMMAND}" -E env VSLANG=1033)
+	set(CMAKE_CL_SHOWINCLUDES_PREFIX "Note: including file: ")
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")

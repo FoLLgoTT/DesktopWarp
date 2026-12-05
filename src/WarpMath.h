@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <string>
 #include <vector>
 
@@ -17,6 +18,17 @@ struct WarpParams
     double linearityCorrectionX = 1.0; // horizontal linearity for anamorphic lens
     double linearityCorrectionY = 1.0; // vertical linearity for anamorphic lens
     double anamorphicFactor = 1.0;     // aspect ratio change of an anamorphic lens (e.g. 1.33), 1 = no lens
+    double edgeBrightnessX = 0.0;      // brightens the left and right edge relative to the center (0.2 = 20 %), 0 = off
+    double edgeBrightnessY = 0.0;      // brightens the top and bottom edge relative to the center
+
+    // Free-form correction before the formula: offsets (x, y) of a gridSize x gridSize grid of points spread evenly
+    // over the canvas (row by row, in canvas widths/heights). A point moves the image content at its position by its
+    // offset on the screen; in between the offsets are interpolated smoothly. All 0 = off.
+    // Only the first gridSize * gridSize * 2 values are used, the rest is always 0.
+    static constexpr int kMinGridSize = 3;
+    static constexpr int kMaxGridSize = 9;
+    int gridSize = 5;
+    std::array<double, kMaxGridSize * kMaxGridSize * 2> grid{};
 };
 
 struct ParamInfo
@@ -34,6 +46,8 @@ struct ParamInfo
 const std::vector<ParamInfo>& GetParamTable();
 const ParamInfo* FindParam(const std::wstring& name);
 bool IsIdentity(const WarpParams& params);
+bool SameParams(const WarpParams& a, const WarpParams& b);  // all parameters and the grid
+bool HasGrid(const WarpParams& params);
 
 struct Vec2
 {
@@ -45,6 +59,14 @@ struct Vec2
 // to the normalized source position that is shown there. The shader's zoom is 1 because the
 // warp is applied at the native resolution of the display.
 Vec2 MapOutputToSource(const WarpParams& params, Vec2 output);
+
+// Interpolated grid offset at a normalized canvas position (Catmull-Rom through the grid points, linear beyond the
+// outer points). MapOutputToSource applies it first: output - GridOffset(output) goes into the formula.
+Vec2 GridOffset(const WarpParams& params, Vec2 canvasPosition);
+// Normalized canvas position of grid point (column, row) without offset.
+Vec2 GridPoint(int gridSize, int column, int row);
+// Changes the number of grid points; the new points take the interpolated offsets of the old grid (same shape).
+void ResizeGrid(WarpParams& params, int gridSize);
 
 struct Rect
 {

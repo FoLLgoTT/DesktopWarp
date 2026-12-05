@@ -34,8 +34,19 @@ cbuffer WarpConstants : register(b0)
     float padding1;
     float4 osdRect;         // on-screen display area in source texels (min, max)
     float osdEnabled;
-    float3 padding2;
+    float edgeBrightnessX;  // brighten the edges relative to the center, 0 = off
+    float edgeBrightnessY;
+    float gridEnabled;      // free-form grid correction
+    float2 crosshair;       // source texel of the crosshair (mouse pointer)
+    float crosshairEnabled;
+    float gridMarkers;      // 1 = show the grid points (calibration)
+    float gridSelected;     // highlighted grid point, -1 = none
+    float gridSizeF;        // grid points per row and column (3..9)
+    float2 padding2;
+    float4 grid[81];        // grid point offsets (xy) in canvas units, gridSize x gridSize points row by row
 };
+
+#define kGridSize int(gridSizeF)
 
 Texture2D desktopTex : register(t0);
 Texture2D cursorColorTex : register(t1);   // cursor drawn over black
@@ -58,8 +69,61 @@ VSOut VSMain(uint id : SV_VertexID)
     return o;
 }
 
+// Offset of grid point (c, r); beyond the outer points extrapolated linearly (same as GridNode in WarpMath.cpp).
+float2 GridNodeInColumn(int c, int r)
+{
+    // r = -1 or kGridSize: ghost point 2 * edge - inner neighbour
+    int edge = clamp(r, 0, kGridSize - 1);
+    int inner = r < 0 ? 1 : kGridSize - 2;
+    float2 node = grid[edge * kGridSize + c].xy;
+    return (r < 0 || r >= kGridSize) ? 2.0 * node - grid[inner * kGridSize + c].xy : node;
+}
+
+float2 GridNode(int c, int r)
+{
+    int edge = clamp(c, 0, kGridSize - 1);
+    int inner = c < 0 ? 1 : kGridSize - 2;
+    float2 node = GridNodeInColumn(edge, r);
+    return (c < 0 || c >= kGridSize) ? 2.0 * node - GridNodeInColumn(inner, r) : node;
+}
+
+float4 CatmullRomWeights(float t)
+{
+    float t2 = t * t, t3 = t2 * t;
+    return 0.5 * float4(-t3 + 2.0 * t2 - t, 3.0 * t3 - 5.0 * t2 + 2.0, -3.0 * t3 + 4.0 * t2 + t, t3 - t2);
+}
+
+// Interpolated grid offset at a normalized canvas position (same as GridOffset in WarpMath.cpp).
+float2 GridOffset(float2 position)
+{
+    float2 g = saturate(position) * (kGridSize - 1);
+    int2 cell = min(int2(g), kGridSize - 2);
+    float4 wx = CatmullRomWeights(g.x - cell.x);
+    float4 wy = CatmullRomWeights(g.y - cell.y);
+    float2 offset = float2(0.0, 0.0);
+    [unroll] for (int j = 0; j < 4; j++)
+    {
+        float2 row = wx.x * GridNode(cell.x - 1, cell.y - 1 + j) + wx.y * GridNode(cell.x, cell.y - 1 + j) +
+                     wx.z * GridNode(cell.x + 1, cell.y - 1 + j) + wx.w * GridNode(cell.x + 2, cell.y - 1 + j);
+        offset += wy[j] * row;
+    }
+    return offset;
+}
+
 float3 TestPatternColor(float2 texel)
 {
+    if (testPattern > 3.5)  // uniformity: 50 % gray (sRGB)
+        return float3(0.5, 0.5, 0.5);
+    if (testPattern > 2.5)  // uniformity: white
+        return float3(1.0, 1.0, 1.0);
+    if (testPattern > 1.5)
+    {
+        // convergence: 1-pixel lines about every 1/32 of the canvas height (square cells, whole pixels), through the
+        // pixel at the center
+        float cell = max(round(canvasSize.y / 32.0), 2.0);
+        float2 d = abs(frac((texel - floor(canvasSize * 0.5) - 0.5) / cell + 0.5) - 0.5) * cell;
+        return min(d.x, d.y) < 0.5 ? float3(1.0, 1.0, 1.0) : float3(0.0, 0.0, 0.0);
+    }
     float2 cell = canvasSize / float2(16.0, 9.0);
     float2 dist = abs(frac(texel / cell + 0.5) - 0.5) * cell;
     float3 col = (min(dist.x, dist.y) < 1.5) ? float3(1.0, 1.0, 1.0) : float3(0.0, 0.0, 0.0);
@@ -79,14 +143,27 @@ float3 SrgbToLinear(float3 c)
     return c <= 0.04045 ? c / 12.92 : pow(max((c + 0.055) / 1.055, 0.0), 2.4);
 }
 
+float3 LinearToSrgb(float3 c)
+{
+    return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(max(c, 0.0), 1.0 / 2.4) - 0.055;
+}
+
 float3 Fetch(float2 coord)
 {
     float2 texel = coord * size;
     float3 col;
     [branch] if (testPattern > 0.5)
-        col = TestPatternColor((canvasRect.xy + coord * canvasRect.zw) * canvasSize) * sdrWhite;  // HDR: SDR white
+    {
+        col = TestPatternColor((canvasRect.xy + coord * canvasRect.zw) * canvasSize);
+        col = hdr > 0.5 ? SrgbToLinear(col) * sdrWhite : col;  // HDR: shown at SDR white
+    }
     else
+    {
         col = desktopTex.SampleLevel(pointSampler, coord, 0).rgb;
+    }
+    // crosshair through the mouse pointer: drawn before the warp, shows how straight desktop lines appear
+    [branch] if (crosshairEnabled > 0.5 && any(abs(texel - crosshair) < 1.0))
+        col = (hdr > 0.5 ? sdrWhite : 1.0) * float3(1.0, 0.85, 0.0);
     [branch] if (osdEnabled > 0.5 && all(texel >= osdRect.xy) && all(texel < osdRect.zw))
     {
         // composited before the warp (and below the cursor): appears undistorted on the screen
@@ -236,7 +313,13 @@ float4 PSMain(VSOut input) : SV_Target
         return float4(1.0, 0.0, 1.0, 1.0);
 
     // the warp is defined on the whole canvas (projection surface), the desktop may cover only a part of it
-    float2 uv = canvasRect.xy + input.uv * canvasRect.zw;
+    float2 canvasPos = canvasRect.xy + input.uv * canvasRect.zw;
+    float2 uv = canvasPos;
+
+    // free-form grid correction (DesktopWarp addition), before the formula
+    [branch] if (gridEnabled > 0.5)
+        uv -= GridOffset(uv);
+
     float xZoomed = uv.x;
     float yZoomed = uv.y;
 
@@ -307,6 +390,35 @@ float4 PSMain(VSOut input) : SV_Target
         result = BicubicFixed(uv, scale, 6, 4);
     else
         result = BicubicFixed(uv, scale, 4, 6);
+
+    // brightness compensation for screens that are darker at the edges: the center is dimmed instead of brightening
+    // the edges, so nothing clips (the corners keep their brightness)
+    [branch] if (edgeBrightnessX > 0.0 || edgeBrightnessY > 0.0)
+    {
+        float2 d = canvasPos * 2.0 - 1.0;
+        float gain = (1.0 + edgeBrightnessX * d.x * d.x + edgeBrightnessY * d.y * d.y) / (1.0 + edgeBrightnessX + edgeBrightnessY);
+        result = hdr > 0.5 ? result * gain : LinearToSrgb(SrgbToLinear(result) * gain);
+    }
+
+    // grid points of the calibration, drawn on the screen (not warped) where their image content appears
+    [branch] if (gridMarkers > 0.5)
+    {
+        float2 p = canvasPos * canvasSize;
+        float px = canvasRect.w * canvasSize.y / size.y;  // canvas pixels per output pixel
+        float radius = canvasSize.y / 60.0;
+        float white = hdr > 0.5 ? sdrWhite : 1.0;
+        [loop] for (uint i = 0; i < uint(kGridSize * kGridSize); i++)
+        {
+            float2 m = (float2(i % uint(kGridSize), i / uint(kGridSize)) / (kGridSize - 1) + grid[i].xy) * canvasSize;
+            float d = length(p - m);
+            bool selected = abs(float(i) - gridSelected) < 0.5;
+            float ring = abs(d - radius);
+            if (ring < 3.0 * px || (selected && d < 4.0 * px))
+                result = float3(0.0, 0.0, 0.0);
+            if (ring < 1.5 * px || (selected && d < 2.5 * px))
+                result = white * (selected ? float3(1.0, 0.85, 0.0) : float3(0.0, 0.85, 1.0));
+        }
+    }
 
     return float4(result, 1.0);
 }
