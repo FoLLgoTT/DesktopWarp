@@ -2,6 +2,7 @@
 
 #include <Windows.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cwchar>
@@ -11,6 +12,8 @@ namespace
 {
     const wchar_t* kGeometrySection = L"Geometry";
     const wchar_t* kSettingsSection = L"Settings";
+    const wchar_t* kGridKey = L"grid";
+    const wchar_t* kGridSizeKey = L"gridSize";
 
     std::wstring ReadString(const std::wstring& path, const wchar_t* section, const wchar_t* key, bool* present = nullptr)
     {
@@ -161,6 +164,46 @@ bool LoadConfig(const std::wstring& path, Config& config, std::wstring& error)
         }
     }
 
+    if (const std::wstring text = ReadString(fullPath, kGeometrySection, kGridSizeKey); !text.empty())
+    {
+        double size = 0.0;
+        if (!ParseDouble(text, size) || size != std::floor(size) || size < WarpParams::kMinGridSize || size > WarpParams::kMaxGridSize)
+        {
+            error = L"Invalid value for " + std::wstring(kGridSizeKey) + L": " + text + L" (" + std::to_wstring(WarpParams::kMinGridSize) +
+                    L" to " + std::to_wstring(WarpParams::kMaxGridSize) + L")";
+            return false;
+        }
+        config.params.gridSize = static_cast<int>(size);
+    }
+    if (const std::wstring text = ReadString(fullPath, kGeometrySection, kGridKey); !text.empty())
+    {
+        // comma separated: x, y offset of each point, row by row
+        std::vector<double> values;
+        size_t start = 0;
+        bool valid = true;
+        while (valid && start <= text.size())
+        {
+            size_t end = text.find(L',', start);
+            if (end == std::wstring::npos)
+                end = text.size();
+            std::wstring item = text.substr(start, end - start);
+            while (!item.empty() && iswspace(item.front()))
+                item.erase(item.begin());
+            double v = 0.0;
+            valid = ParseDouble(item, v);
+            values.push_back(v);
+            start = end + 1;
+        }
+        const size_t expected = static_cast<size_t>(config.params.gridSize * config.params.gridSize * 2);
+        if (!valid || values.size() != expected)
+        {
+            error = L"Invalid value for " + std::wstring(kGridKey) + L": expected " + std::to_wstring(expected) + L" numbers (gridSize " +
+                    std::to_wstring(config.params.gridSize) + L") separated by commas.";
+            return false;
+        }
+        std::copy(values.begin(), values.end(), config.params.grid.begin());
+    }
+
     Settings& s = config.settings;
     if (auto v = ReadString(fullPath, kSettingsSection, L"display"); !v.empty())
         s.display = v;
@@ -191,6 +234,18 @@ bool LoadConfig(const std::wstring& path, Config& config, std::wstring& error)
             return false;
         }
     }
+    if (auto v = ReadString(fullPath, kSettingsSection, L"calibrationKeys"); !v.empty())
+    {
+        if (_wcsicmp(v.c_str(), L"all") == 0)
+            s.calibrationBlocksAllKeys = true;
+        else if (_wcsicmp(v.c_str(), L"own") == 0)
+            s.calibrationBlocksAllKeys = false;
+        else
+        {
+            error = L"Invalid value for calibrationKeys: " + v + L" (all or own)";
+            return false;
+        }
+    }
     return true;
 }
 
@@ -204,6 +259,25 @@ bool SaveParams(const std::wstring& path, const WarpParams& params, std::wstring
             error = L"Could not write: " + fullPath;
             return false;
         }
+    }
+    // the grid only when used (an unused grid would be a long line of zeros)
+    std::wstring grid;
+    if (HasGrid(params))
+    {
+        for (size_t i = 0; i < static_cast<size_t>(params.gridSize * params.gridSize * 2); ++i)
+        {
+            if (i > 0)
+                grid += (i % 2 == 0) ? L",  " : L", ";
+            grid += FormatNumber(params.grid[i]);
+        }
+    }
+    const std::wstring gridSize = std::to_wstring(params.gridSize);
+    const bool writeSize = !grid.empty() || params.gridSize != WarpParams{}.gridSize;
+    if ((!WritePrivateProfileStringW(kGeometrySection, kGridSizeKey, writeSize ? gridSize.c_str() : nullptr, fullPath.c_str()) && writeSize) ||
+        (!WritePrivateProfileStringW(kGeometrySection, kGridKey, grid.empty() ? nullptr : grid.c_str(), fullPath.c_str()) && !grid.empty()))
+    {
+        error = L"Could not write: " + fullPath;
+        return false;
     }
     return true;
 }

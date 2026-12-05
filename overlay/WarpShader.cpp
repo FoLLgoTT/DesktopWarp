@@ -1,6 +1,7 @@
 #include "WarpShader.h"
 
 #include <cstring>
+#include <iterator>
 
 using Microsoft::WRL::ComPtr;
 
@@ -35,6 +36,16 @@ WarpConstants MakeWarpConstants(const WarpParams& p, unsigned width, unsigned he
     c.canvasSizeY = c.sizeY;
     c.sdrWhite = 1.0f;
     c.antiAliasing = 1.0f;
+    c.edgeBrightnessX = static_cast<float>(p.edgeBrightnessX);
+    c.edgeBrightnessY = static_cast<float>(p.edgeBrightnessY);
+    c.gridEnabled = HasGrid(p) ? 1.0f : 0.0f;
+    c.gridSelected = -1.0f;
+    c.gridSize = static_cast<float>(p.gridSize);
+    for (size_t i = 0; i < static_cast<size_t>(p.gridSize * p.gridSize); ++i)
+    {
+        c.grid[i][0] = static_cast<float>(p.grid[i * 2]);
+        c.grid[i][1] = static_cast<float>(p.grid[i * 2 + 1]);
+    }
     return c;
 }
 

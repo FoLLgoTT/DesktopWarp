@@ -37,7 +37,7 @@ Start `DesktopWarp.exe`. It runs in the notification area (tray); right-click op
 | Hotkey | Function |
 |---|---|
 | Ctrl+Alt+Shift+W | Warp on/off |
-| Ctrl+Alt+Shift+T | Test pattern (grid, circle, cross, red frame) on/off |
+| Ctrl+Alt+Shift+T | Next test pattern (geometry, convergence, white, gray, off) |
 | Ctrl+Alt+Shift+K | Open the calibration |
 | Ctrl+Alt+Shift+Q | Quit |
 
@@ -75,17 +75,59 @@ the current one. Every change is applied immediately:
 |---|---|
 | Up/Down | select parameter |
 | Left/Right | change value (Shift = finer, Ctrl = coarser) |
-| R / 0 | reset the parameter / all parameters |
-| T | test pattern on/off |
+| R / 0 | reset the parameter / all parameters and the grid |
+| Ctrl+Z | undo (repeated changes of the same value count as one step) |
+| G | grid mode on/off (see below) |
+| T | next test pattern: geometry, convergence (fine 1-pixel grid), white, 50 % gray, off |
+| X | crosshair through the mouse pointer on/off |
 | W | warp on/off (shows the unwarped image for comparison) |
 | S | save the values to the INI |
 | P | move the panel (center, top, bottom) |
 | Q / Esc | close the calibration, the warp stays active |
 
-While the calibration is open, these keys belong to it and do not reach other programs; all other keys work as usual,
-as do combinations with Alt or the Windows key (e.g. the hotkeys above, Alt+Tab). Closing the calibration switches the
-test pattern off and the warp on again.
+While the calibration is open, the keyboard belongs to it: no key reaches the programs in the background, so nothing
+can be triggered there unnoticed. Exceptions are combinations with Alt or the Windows key (e.g. the hotkeys above,
+Alt+Tab), the modifier and lock keys, Print and the volume/media keys. With `calibrationKeys=own` in `[Settings]`, only
+the calibration keys, Enter and Space are held back and all other keys work as usual. Closing the calibration switches
+the test pattern and the crosshair off and the warp on again.
 Calibrate at the native resolution if possible: the test pattern then covers the whole canvas.
+
+The **crosshair** is drawn into the desktop image before the warp: two straight desktop lines through the mouse pointer.
+On a correctly calibrated screen they look straight from the seat at every position.
+
+### Grid (free-form correction)
+
+If the formula cannot match the screen exactly (slightly wavy screen material, a projector mounted off axis), the grid
+corrects what is left. It consists of 5 x 5 points (3 x 3 to 9 x 9 with +/-) spread evenly over the canvas. Each point moves the image content at
+its position on the screen; in between, the offsets are interpolated smoothly (Catmull-Rom). The grid is applied on top
+of the formula, so set the formula parameters first.
+
+Press G in the calibration: the points appear as circles on the screen (the selected one in yellow) and the geometry
+test pattern is switched on.
+
+| Input | Function |
+|---|---|
+| Mouse | drag a point with the left button (Shift = finer); clicks elsewhere work as usual |
+| Tab / Shift+Tab | select the next / previous point |
+| Arrow keys | move the selected point by 2 pixels (Shift = 0.5, Ctrl = 20) |
+| + / - | more / fewer points (3 x 3 to 9 x 9); the shape of the correction is kept |
+| R / 0 | reset the point / everything |
+| G | back to the parameters |
+
+While dragging, the mouse pointer stays at the image content under it and travels with the point. The panel moves to
+the top or bottom by itself when it would cover the selected point. Start with few points for the large shape and
+add more for local corrections: going from 5 x 5 to 9 x 9 keeps the correction exactly, going down smooths it.
+
+The grid is saved with S as `gridSize=` and `grid=` in `[Geometry]` (gridSize² x 2 numbers: x and y offset of each
+point in canvas widths/heights, row by row); both are removed from the INI when all points are back at 0 and the
+size is the default 5.
+
+### Brightness at the edges
+
+Curved screens often look darker at the sides. `edgeBrightnessX` and `edgeBrightnessY` (calibration or INI) brighten
+the left/right and top/bottom edges relative to the center, e.g. 0.2 = edges 20 % brighter. Nothing can be brighter
+than white, so the center is dimmed instead and the corners keep their full brightness. Use the white or gray test
+pattern to judge it. The compensation is applied in linear light, in SDR and HDR.
 
 ## Virtual resolutions and black bars (canvas)
 
@@ -239,7 +281,14 @@ Tests:
 - `WarpMathTests` checks the CPU port of the formula.
 - `WarpShaderTests` renders the shader with the D3D11 software rasterizer (WARP) over a texture that contains its own
   coordinates. It checks the mapping against the CPU formula, the black border, canvas letterboxing/pillarboxing,
-  the anti-aliasing filter and the mouse pointer compositing in SDR and HDR.
+  the anti-aliasing filter, the grid correction (3 x 3 to 9 x 9), the test patterns, the edge brightness, the
+  crosshair and grid markers, and the mouse pointer and OSD compositing in SDR and HDR.
+
+With Ninja, the compiler always runs with English messages (`VSLANG=1033`): Ninja finds the header dependencies in
+the `/showIncludes` output, whose wording depends on the Visual Studio language.
+
+Every push to `main` and every pull request is built and tested by GitHub Actions (`.github/workflows/ci.yml`); the
+exes and the setup are kept as a build artifact for 14 days.
 
 The shader parameters `widthNative`/`heightNative` are omitted. The native resolution of the monitor is always used (shader zoom = 1).
 

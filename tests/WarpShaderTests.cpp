@@ -341,6 +341,83 @@ namespace
         std::printf("%s -> %s\n", hdr ? "OSD HDR       " : "OSD           ", failures == 0 ? "ok" : "FAILED");
         return failures;
     }
+
+    float LinearToSrgb(float c)
+    {
+        return c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f;
+    }
+
+    // Uniformity patterns (white, 50 % gray), the convergence grid and the edge brightness compensation, which dims
+    // the center so that the corners keep full brightness. HDR: linear, scaled to SDR white.
+    int PatternAndBrightnessTest(Gpu& gpu, bool hdr)
+    {
+        const float white = hdr ? 2.5f : 1.0f;
+        auto at = [](const std::vector<float>& image, unsigned x, unsigned y) { return &image[(y * kWidth + x) * 4]; };
+        int failures = 0;
+
+        WarpConstants c = MakeWarpConstants(WarpParams{}, kWidth, kHeight);
+        c.hdr = hdr ? 1.0f : 0.0f;
+        c.sdrWhite = white;
+        c.testPattern = static_cast<float>(kPatternGray);
+        const float gray = at(Render(gpu, c), 50, 50)[1];
+        if (std::abs(gray - (hdr ? SrgbToLinear(0.5f) * white : 0.5f)) > 0.01f)
+            ++failures;
+
+        c.testPattern = static_cast<float>(kPatternConvergence);
+        const auto conv = Render(gpu, c);
+        // lines every 90 / 32 texels through the center: the center pixel row is lit, a dark pixel exists nearby
+        if (at(conv, kWidth / 2, kHeight / 2)[0] < 0.9f * white)
+            ++failures;
+
+        WarpParams p;
+        p.edgeBrightnessX = 0.3;
+        p.edgeBrightnessY = 0.1;
+        c = MakeWarpConstants(p, kWidth, kHeight);
+        c.hdr = hdr ? 1.0f : 0.0f;
+        c.sdrWhite = white;
+        c.testPattern = static_cast<float>(kPatternWhite);
+        const auto image = Render(gpu, c);
+        const float centerGain = 1.0f / 1.4f;  // (1 + 0 + 0) / (1 + 0.3 + 0.1)
+        const float expectedCenter = hdr ? centerGain * white : LinearToSrgb(centerGain);
+        const float* center = at(image, kWidth / 2, kHeight / 2);
+        const float* corner = at(image, 0, 0);
+        // pixel centers are half a pixel away from the exact center and corner
+        if (std::abs(center[0] - expectedCenter) > 0.01f || std::abs(corner[0] - white) > 0.03f * white)
+            ++failures;
+        std::printf("%s -> %s\n", hdr ? "pattern/bright HDR" : "pattern/bright", failures == 0 ? "ok" : "FAILED");
+        return failures;
+    }
+
+    // Crosshair through a source texel (before the warp) and grid point markers (on the screen, after the warp).
+    int CrosshairAndMarkerTest(Gpu& gpu)
+    {
+        auto at = [](const std::vector<float>& image, unsigned x, unsigned y) { return &image[(y * kWidth + x) * 4]; };
+        int failures = 0;
+        WarpConstants c = MakeWarpConstants(WarpParams{}, kWidth, kHeight);
+        c.crosshairEnabled = 1.0f;
+        c.crosshairX = 40.5f;
+        c.crosshairY = 30.5f;
+        auto image = Render(gpu, c);
+        const float* onLine = at(image, 40, 10);
+        const float* offLine = at(image, 42, 10);
+        if (std::abs(onLine[0] - 1.0f) > 0.01f || std::abs(onLine[1] - 0.85f) > 0.01f || std::abs(offLine[0] - 42.5f / kWidth) > 1e-3f)
+            ++failures;
+
+        // center point moved right by 0.1 canvas widths (16 px) and selected: marker dot at (96, 45)
+        WarpParams p;
+        p.grid[12 * 2] = 0.1;
+        c = MakeWarpConstants(p, kWidth, kHeight);
+        c.gridMarkers = 1.0f;
+        c.gridSelected = 12.0f;
+        image = Render(gpu, c);
+        const float* dot = at(image, 96, 45);
+        const float* corner = at(image, 0, 0);  // unselected marker ring around (0, 0) with radius 1.5 px
+        if (std::abs(dot[0] - 1.0f) > 0.01f || std::abs(dot[1] - 0.85f) > 0.01f || dot[2] > 0.01f ||
+            std::abs(corner[1] - 0.85f) > 0.01f || std::abs(corner[2] - 1.0f) > 0.01f)
+            ++failures;
+        std::printf("crosshair/markers -> %s\n", failures == 0 ? "ok" : "FAILED");
+        return failures;
+    }
 }
 
 int main()
@@ -399,6 +476,25 @@ int main()
     failures += Compare(gpu, "anamorph-box", anamorphic, &letterbox);
     failures += Compare(gpu, "anamorph-pill", anamorphic, &pillarbox);
 
+    // free-form grid (same interpolation as WarpMath), alone, with the formula and with a letterbox canvas
+    WarpParams grid;
+    grid.grid[(2 * 5 + 2) * 2] = 0.03;       // center point right
+    grid.grid[(1 * 5 + 3) * 2 + 1] = -0.02;  // upper right inner point up
+    grid.grid[(0 * 5 + 0) * 2] = 0.015;      // top left corner
+    grid.grid[(4 * 5 + 1) * 2 + 1] = 0.01;
+    failures += Compare(gpu, "grid", grid);
+    WarpParams gridCurved = grid;
+    gridCurved.distortionFactorX = 0.1;
+    gridCurved.trapezTop = 0.9;
+    failures += Compare(gpu, "grid-curved", gridCurved);
+    failures += Compare(gpu, "grid-letterbox", gridCurved, &letterbox);
+    WarpParams grid3 = gridCurved, grid9 = gridCurved;
+    ResizeGrid(grid3, 3);
+    ResizeGrid(grid9, 9);
+    grid9.grid[(7 * 9 + 6) * 2] = -0.012;
+    failures += Compare(gpu, "grid 3x3", grid3);
+    failures += Compare(gpu, "grid 9x9", grid9);
+
     // the test pattern is not squeezed: its red frame stays at the edge of the canvas
     {
         WarpParams lens;
@@ -431,6 +527,9 @@ int main()
     failures += CursorTest(gpu, true);
     failures += OsdTest(gpu, false);
     failures += OsdTest(gpu, true);
+    failures += PatternAndBrightnessTest(gpu, false);
+    failures += PatternAndBrightnessTest(gpu, true);
+    failures += CrosshairAndMarkerTest(gpu);
 
     // solid color mode used by the self test
     WarpConstants solid = MakeWarpConstants(identity, kWidth, kHeight);

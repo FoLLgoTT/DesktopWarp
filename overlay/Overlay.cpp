@@ -676,7 +676,7 @@ Overlay::Status Overlay::RenderAndPresent(const WarpConstants& constants, std::w
     return Status::Ok;
 }
 
-Overlay::Status Overlay::Tick(const WarpParams& params, bool testPattern, unsigned waitMs, std::wstring& error)
+Overlay::Status Overlay::Tick(const WarpParams& params, const OverlayView& view, unsigned waitMs, std::wstring& error)
 {
     bool changed = false;
     const Status status = Capture(waitMs, changed, error);
@@ -704,7 +704,15 @@ Overlay::Status Overlay::Tick(const WarpParams& params, bool testPattern, unsign
 
     WarpConstants c = MakeWarpConstants(params, m_width, m_height);
     ::SetCanvas(c, m_canvas);
-    c.testPattern = testPattern ? 1.0f : 0.0f;
+    c.testPattern = static_cast<float>(view.testPattern);
+    c.gridMarkers = view.gridMarkers ? 1.0f : 0.0f;
+    c.gridSelected = static_cast<float>(view.gridSelected);
+    if (view.crosshair)
+    {
+        c.crosshairEnabled = 1.0f;
+        c.crosshairX = static_cast<float>(m_cursorPos.x - m_output.rect.left) + 0.5f;
+        c.crosshairY = static_cast<float>(m_cursorPos.y - m_output.rect.top) + 0.5f;
+    }
     c.hdr = m_hdr ? 1.0f : 0.0f;
     c.sdrWhite = m_hdr ? m_sdrWhite : 1.0f;
     c.antiAliasing = m_antiAliasing ? 1.0f : 0.0f;
@@ -713,10 +721,36 @@ Overlay::Status Overlay::Tick(const WarpParams& params, bool testPattern, unsign
         // centered horizontally; vertically centered, near the top or near the bottom of the desktop
         const float w = static_cast<float>(m_osd.Width()), h = static_cast<float>(m_osd.Height());
         const float margin = std::round(m_height / 12.0f);
-        const float y = m_osdPosition == 1 ? margin : m_osdPosition == 2 ? m_height - h - margin : std::round((m_height - h) / 2.0f);
+        auto top = [&](int position) {
+            return std::max(position == 1 ? margin : position == 2 ? m_height - h - margin : std::round((m_height - h) / 2.0f), 0.0f);
+        };
+        const float x = std::round((m_width - w) / 2.0f);
+        float y = top(m_osdPosition);
+        if (view.gridMarkers && view.gridSelected >= 0 && view.gridSelected < params.gridSize * params.gridSize && m_canvas.width > 1.0)
+        {
+            // Grid calibration: the panel must not cover the selected point. Keep the chosen position if possible,
+            // otherwise take the first free one of top, bottom, center. (The panel is drawn before the warp and the
+            // marker after it; the clearance covers the difference.)
+            const int n = params.gridSize;
+            const Vec2 node = GridPoint(n, view.gridSelected % n, view.gridSelected / n);
+            const double mx = ((node.x + params.grid[view.gridSelected * 2]) * m_canvas.width - m_canvas.desktop.x) / m_canvas.desktop.width * m_width;
+            const double my = ((node.y + params.grid[view.gridSelected * 2 + 1]) * m_canvas.height - m_canvas.desktop.y) / m_canvas.desktop.height * m_height;
+            const double clearance = m_height / 20.0;
+            auto covers = [&](float panelTop) {
+                return mx > x - clearance && mx < x + w + clearance && my > panelTop - clearance && my < panelTop + h + clearance;
+            };
+            for (int position : { m_osdPosition, 1, 2, 0 })
+            {
+                if (!covers(top(position)))
+                {
+                    y = top(position);
+                    break;
+                }
+            }
+        }
         c.osdEnabled = 1.0f;
-        c.osdMinX = std::round((m_width - w) / 2.0f);
-        c.osdMinY = std::max(y, 0.0f);
+        c.osdMinX = x;
+        c.osdMinY = y;
         c.osdMaxX = c.osdMinX + w;
         c.osdMaxY = c.osdMinY + h;
     }

@@ -186,7 +186,106 @@ namespace
         CHECK(!load(L"distortionBowY", L"0"));
         CHECK(load(L"distortionFactorX", L"-0.2"));
         CHECK(!load(L"anamorphicFactor", L"0"));
+        CHECK(!load(L"edgeBrightnessX", L"-0.1"));
+        CHECK(!load(L"grid", L"0.1, 0.2"));  // wrong count
+
+        auto keys = [&](const wchar_t* value, bool& blocksAll) {
+            DeleteFileW(path.c_str());
+            WritePrivateProfileStringW(L"Settings", L"calibrationKeys", value, path.c_str());
+            Config config;
+            std::wstring error;
+            const bool ok = LoadConfig(path, config, error);
+            blocksAll = config.settings.calibrationBlocksAllKeys;
+            return ok;
+        };
+        bool blocksAll = false;
+        CHECK(keys(L"own", blocksAll) && !blocksAll);
+        CHECK(keys(L"all", blocksAll) && blocksAll);
+        CHECK(!keys(L"some", blocksAll));
         DeleteFileW(path.c_str());
+    }
+
+    // The interpolation passes through the grid points, is smooth in between and moves the image content.
+    void GridCorrection()
+    {
+        WarpParams p;
+        CHECK(!HasGrid(p));
+        const int center = 2 * p.gridSize + 2;
+        p.grid[center * 2] = 0.02;
+        p.grid[center * 2 + 1] = -0.01;
+        CHECK(HasGrid(p) && !IsIdentity(p));
+        const Vec2 atPoint = GridOffset(p, GridPoint(5, 2, 2));
+        CHECK(Near(atPoint.x, 0.02) && Near(atPoint.y, -0.01));
+        const Vec2 neighbour = GridOffset(p, GridPoint(5, 3, 2));
+        CHECK(Near(neighbour.x, 0.0) && Near(neighbour.y, 0.0));
+        const Vec2 between = GridOffset(p, { 0.625, 0.5 });
+        CHECK(between.x > 0.0 && between.x < 0.02);
+        // content at the point appears offset: output (point + offset) shows source (point)
+        const Vec2 s = MapOutputToSource(p, { 0.5 + 0.02, 0.5 - 0.01 });
+        CHECK(Near(s.x, 0.5, 2e-3) && Near(s.y, 0.5, 2e-3));
+
+        // saved and loaded with the INI
+        wchar_t dir[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, dir);
+        const std::wstring path = std::wstring(dir) + L"DesktopWarpGridTest.ini";
+        DeleteFileW(path.c_str());
+        WritePrivateProfileStringW(L"Geometry", L"distortionFactorX", L"0", path.c_str());
+        std::wstring error;
+        CHECK(SaveParams(path, p, error));
+        Config config;
+        CHECK(LoadConfig(path, config, error));
+        CHECK(SameParams(config.params, p));
+        CHECK(SaveParams(path, WarpParams{}, error));  // unused grid: key removed
+        wchar_t value[16] = {};
+        GetPrivateProfileStringW(L"Geometry", L"grid", L"missing", value, 16, path.c_str());
+        CHECK(std::wstring(value) == L"missing");
+
+        // another grid size: saved with gridSize, the number of values must match
+        WarpParams fine = p;
+        ResizeGrid(fine, 9);
+        CHECK(fine.gridSize == 9);
+        CHECK(SaveParams(path, fine, error));
+        Config fineConfig;
+        CHECK(LoadConfig(path, fineConfig, error));
+        CHECK(SameParams(fineConfig.params, fine));
+        WritePrivateProfileStringW(L"Geometry", L"gridSize", L"7", path.c_str());
+        Config mismatch;
+        CHECK(!LoadConfig(path, mismatch, error));
+        WritePrivateProfileStringW(L"Geometry", L"gridSize", L"10", path.c_str());
+        CHECK(!LoadConfig(path, mismatch, error));
+        DeleteFileW(path.c_str());
+    }
+
+    // Changing the grid size keeps the shape of the correction: 5 -> 9 is exact at the old points (9 contains the
+    // 5 x 5 positions), and back to 5 restores the original offsets.
+    void GridResize()
+    {
+        WarpParams p;
+        p.grid[(1 * 5 + 3) * 2] = 0.02;
+        p.grid[(2 * 5 + 2) * 2 + 1] = -0.015;
+        p.grid[(4 * 5 + 0) * 2] = 0.01;
+        WarpParams fine = p;
+        ResizeGrid(fine, 9);
+        bool same = true;
+        for (double y = 0.0; y <= 1.0; y += 0.25)
+        {
+            for (double x = 0.0; x <= 1.0; x += 0.25)
+            {
+                const Vec2 a = GridOffset(p, { x, y }), b = GridOffset(fine, { x, y });
+                same = same && Near(a.x, b.x, 1e-6) && Near(a.y, b.y, 1e-6);
+            }
+        }
+        CHECK(same);
+        WarpParams back = fine;
+        ResizeGrid(back, 5);
+        CHECK(SameParams(back, p));
+        // coarser grid: values beyond the used points stay 0
+        WarpParams coarse = p;
+        ResizeGrid(coarse, 3);
+        bool tailZero = true;
+        for (size_t i = 3 * 3 * 2; i < coarse.grid.size(); ++i)
+            tailZero = tailZero && coarse.grid[i] == 0.0;
+        CHECK(coarse.gridSize == 3 && tailZero);
     }
 }
 
@@ -201,6 +300,8 @@ int main()
     AnamorphicSqueeze();
     ProcessList();
     ConfigRejectsInvalidValues();
+    GridCorrection();
+    GridResize();
 
     if (g_failures == 0)
         std::printf("All tests passed.\n");

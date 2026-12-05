@@ -14,6 +14,8 @@ struct Settings
     std::vector<std::wstring> anamorphicOffProcesses = { L"mpc-hc64.exe", L"mpc-hc.exe", L"mpc-be64.exe", L"mpc-be.exe" };
     bool hdr = true;           // hdr=auto: HDR desktops are captured and shown in HDR (scRGB); off = tone mapped 8 bit
     bool antiAliasing = true;  // widen the filter where the warp shrinks the image
+    // While the calibration is open, keys without Alt/Windows key never reach other programs (not only its own keys).
+    bool calibrationBlocksAllKeys = true;
 };
 
 struct Config

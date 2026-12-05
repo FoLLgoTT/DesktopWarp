@@ -22,7 +22,21 @@ struct WarpConstants
     // (1 = 80 nits), used for the cursor and the test pattern. antiAliasing: widen the filter where the warp shrinks.
     float hdr, sdrWhite, antiAliasing, padding1;
     float osdMinX, osdMinY, osdMaxX, osdMaxY;    // on-screen display area in source texels
-    float osdEnabled, padding2, padding3, padding4;
+    float osdEnabled, edgeBrightnessX, edgeBrightnessY, gridEnabled;
+    float crosshairX, crosshairY, crosshairEnabled, gridMarkers;  // crosshair through this source texel; grid point markers
+    float gridSelected, gridSize, padding2, padding3;            // highlighted grid point (index, -1 = none), points per row
+    float grid[WarpParams::kMaxGridSize * WarpParams::kMaxGridSize][4];  // offset x, y in canvas units, unused, unused
+};
+
+// Test patterns (testPattern constant).
+enum TestPatternKind : int
+{
+    kPatternOff = 0,
+    kPatternGeometry,     // grid, circle, cross, red frame
+    kPatternConvergence,  // fine 1-pixel grid
+    kPatternWhite,        // uniformity: full white (SDR white in HDR)
+    kPatternGray,         // uniformity: 50 % gray
+    kPatternCount,
 };
 static_assert(sizeof(WarpConstants) % 16 == 0);
 

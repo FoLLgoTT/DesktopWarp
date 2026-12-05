@@ -19,6 +19,15 @@ struct OutputInfo
     DXGI_MODE_ROTATION rotation = DXGI_MODE_ROTATION_UNSPECIFIED;
 };
 
+// What is shown besides the desktop.
+struct OverlayView
+{
+    int testPattern = 0;     // TestPatternKind
+    bool crosshair = false;  // lines through the mouse pointer
+    bool gridMarkers = false;
+    int gridSelected = -1;
+};
+
 std::vector<OutputInfo> EnumerateOutputs();
 // spec: empty (only output / primary), 1-based index or GDI name
 const OutputInfo* SelectOutput(const std::vector<OutputInfo>& outputs, const std::wstring& spec, std::wstring& error);
@@ -45,7 +54,7 @@ public:
     bool Init(const OutputInfo& output, bool allowHdr, std::wstring& error);
 
     // Waits up to waitMs for a new desktop frame, then renders and presents if anything changed.
-    Status Tick(const WarpParams& params, bool testPattern, unsigned waitMs, std::wstring& error);
+    Status Tick(const WarpParams& params, const OverlayView& view, unsigned waitMs, std::wstring& error);
 
     // Self test: shows a solid color and checks that it does not show up in the captured image.
     bool ProbeCaptureExclusion(bool& excluded, std::wstring& error);
