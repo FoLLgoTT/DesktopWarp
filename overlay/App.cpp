@@ -14,6 +14,7 @@
 #include <TlHelp32.h>
 
 #include <atomic>
+#include <cmath>
 #include <filesystem>
 #include <memory>
 #include <thread>
@@ -130,6 +131,7 @@ namespace
         bool CreateOverlay();
         void DestroyOverlay();
         void UpdateCanvas();
+        void UpdateHdrStatus();
         void UpdateAnamorphicPause(double anamorphicFactor);
         void LogError(const std::wstring& error);
         void Idle(DWORD ms);
@@ -157,6 +159,10 @@ namespace
         bool m_shownEnabled = true;        // last "enabled" state shown in the log and the tray tip
         unsigned m_canvasFailures = 0;     // consecutive canvas checks that did not match the desktop
         std::vector<std::wstring> m_anamorphicOffProcesses;
+        bool m_allowHdr = true;
+        bool m_antiAliasing = true;
+        double m_sdrWhite = 0.0;  // last logged SDR white level, 0 = none yet
+        std::wstring m_hdrInfo;   // shown in the tray tip and the calibration display
         std::wstring m_anamorphicPausedBy;
         ULONGLONG m_nextProcessCheck = 0;
 
@@ -308,6 +314,10 @@ namespace
         m_displaySpec = display;
         m_configTime = WriteTime(path);
         m_anamorphicOffProcesses = config.settings.anamorphicOffProcesses;
+        if (!initial && config.settings.hdr != m_allowHdr)
+            m_rebuild = true;  // the capture format is chosen when the overlay is created
+        m_allowHdr = config.settings.hdr;
+        m_antiAliasing = config.settings.antiAliasing;
         m_nextProcessCheck = 0;
 
         bool keptCalibration = false;
@@ -366,7 +376,7 @@ namespace
             return false;
         }
         auto overlay = std::make_unique<Overlay>();
-        if (!overlay->Init(*output, error))
+        if (!overlay->Init(*output, m_allowHdr, error))
         {
             LogError(error);
             return false;
@@ -377,11 +387,47 @@ namespace
         m_canvasDescription.clear();
         m_lastError.clear();
         const RECT& r = output->rect;
-        m_status = L"active on " + output->deviceName;
         Log(L"Overlay active: " + output->deviceName + L" " + std::to_wstring(r.right - r.left) + L"x" + std::to_wstring(r.bottom - r.top) +
             L" @ " + std::to_wstring(r.left) + L"," + std::to_wstring(r.top) + L" (" + output->adapterName + L")");
-        UpdateTrayTip();
+        m_sdrWhite = 0.0;  // HDR: queried, logged and shown by UpdateCanvas right after this (before the first frame)
+        m_hdrInfo.clear();
+        if (!m_overlay->Hdr())
+            UpdateHdrStatus();
         return true;
+    }
+
+    void App::UpdateHdrStatus()
+    {
+        if (!m_overlay)
+            return;
+        std::wstring info, tip;
+        if (m_overlay->Hdr())
+        {
+            const std::wstring nits = std::to_wstring(std::lround(m_sdrWhite * 80.0));
+            info = L"on (SDR white " + nits + L" nits)";
+            tip = L"HDR, SDR white " + nits + L" nits";
+        }
+        else if (m_overlay->HdrDesktop())
+        {
+            info = m_allowHdr ? L"off - HDR display, but HDR capture is not available: tone mapped to 8 bit"
+                              : L"off - HDR display, tone mapped to 8 bit (hdr=off)";
+            tip = L"HDR display in 8 bit";
+        }
+        else
+        {
+            info = L"off (SDR display)";
+            tip = L"SDR";
+        }
+        if (info == m_hdrInfo)
+            return;
+        m_hdrInfo = info;
+        Log(L"HDR: " + info + (m_overlay->Hdr() ? L", used for the mouse pointer and the test pattern." : L"."));
+        m_status = L"active on " + m_overlay->Output().deviceName + L", " + tip;
+        UpdateTrayTip();
+        std::lock_guard lock(m_state.mutex);
+        m_state.hdrInfo = info;
+        m_state.display = m_overlay->Output().deviceName;
+        ++m_state.version;
     }
 
     void App::UpdateCanvas()
@@ -391,6 +437,18 @@ namespace
         if (!m_overlay || now < m_nextCanvasCheck)
             return;
         m_nextCanvasCheck = now + 1000;
+
+        // HDR: the "SDR content brightness" slider can change at any time without a mode change.
+        if (m_overlay->Hdr())
+        {
+            const double sdrWhite = QuerySdrWhiteLevel(m_overlay->Output().deviceName);
+            m_overlay->SetSdrWhite(sdrWhite);
+            if (sdrWhite != m_sdrWhite)
+            {
+                m_sdrWhite = sdrWhite;
+                UpdateHdrStatus();
+            }
+        }
 
         Canvas canvas;
         std::wstring description, error;
@@ -447,6 +505,13 @@ namespace
     {
         m_cursorHider.SetHidden(false);
         m_overlay.reset();
+        if (!m_hdrInfo.empty())
+        {
+            m_hdrInfo.clear();
+            std::lock_guard lock(m_state.mutex);
+            m_state.hdrInfo.clear();
+            ++m_state.version;
+        }
     }
 
     void App::Idle(DWORD ms)
@@ -761,11 +826,15 @@ namespace
 
             WarpParams params;
             bool enabled, testPattern;
+            std::vector<OsdLine> osd;
+            int osdPosition;
             {
                 std::lock_guard lock(m_state.mutex);
                 params = m_state.params;
                 enabled = m_state.enabled;
                 testPattern = m_state.testPattern;
+                osd = m_state.osd;
+                osdPosition = m_state.osdPosition;
             }
             if (enabled != m_shownEnabled)
             {
@@ -779,10 +848,16 @@ namespace
 
             if (!enabled)
             {
-                if (m_overlay)
-                    DestroyOverlay();
-                Idle(100);
-                continue;
+                // While calibrating the overlay stays and shows the unwarped image with the OSD for comparison.
+                if (m_calibration)
+                    params = WarpParams{};
+                else
+                {
+                    if (m_overlay)
+                        DestroyOverlay();
+                    Idle(100);
+                    continue;
+                }
             }
             if (m_rebuild)
             {
@@ -806,6 +881,8 @@ namespace
                 continue;
 
             std::wstring error;
+            m_overlay->SetAntiAliasing(m_antiAliasing);
+            m_overlay->SetOsd(osd, osdPosition);
             const Overlay::Status status = m_overlay->Tick(params, testPattern, 8, error);
             if (status != Overlay::Status::Ok)
             {

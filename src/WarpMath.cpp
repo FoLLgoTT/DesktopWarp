@@ -14,16 +14,16 @@ const std::vector<ParamInfo>& GetParamTable()
 {
     constexpr double none = -HUGE_VAL;
     static const std::vector<ParamInfo> table = {
-        { L"distortionFactorX",    &WarpParams::distortionFactorX,    0.0, 0.01,  none },
-        { L"distortionFactorY",    &WarpParams::distortionFactorY,    0.0, 0.01,  none },
-        { L"distortionCenterX",    &WarpParams::distortionCenterX,    1.0, 0.05,  none },
-        { L"distortionCenterY",    &WarpParams::distortionCenterY,    1.0, 0.05,  none },
-        { L"distortionBowY",       &WarpParams::distortionBowY,       1.0, 0.05,  0.05 },
-        { L"trapezTop",            &WarpParams::trapezTop,            1.0, 0.005, 0.05 },
-        { L"trapezBottom",         &WarpParams::trapezBottom,         1.0, 0.005, 0.05 },
-        { L"linearityCorrectionX", &WarpParams::linearityCorrectionX, 1.0, 0.01,  none },
-        { L"linearityCorrectionY", &WarpParams::linearityCorrectionY, 1.0, 0.01,  none },
-        { L"anamorphicFactor",     &WarpParams::anamorphicFactor,     1.0, 0.01,  0.25 },
+        { L"distortionFactorX",    &WarpParams::distortionFactorX,    0.0, 0.01,  none, L"Distortion factor X",    -0.3, 0.3 },
+        { L"distortionFactorY",    &WarpParams::distortionFactorY,    0.0, 0.01,  none, L"Distortion factor Y",    -0.3, 0.3 },
+        { L"distortionCenterX",    &WarpParams::distortionCenterX,    1.0, 0.05,  none, L"Distortion center X",    0.0,  2.0 },
+        { L"distortionCenterY",    &WarpParams::distortionCenterY,    1.0, 0.05,  none, L"Distortion center Y",    0.0,  2.0 },
+        { L"distortionBowY",       &WarpParams::distortionBowY,       1.0, 0.05,  0.05, L"Distortion bow Y",       0.0,  2.0 },
+        { L"trapezTop",            &WarpParams::trapezTop,            1.0, 0.005, 0.05, L"Trapezoid top",          0.8,  1.2 },
+        { L"trapezBottom",         &WarpParams::trapezBottom,         1.0, 0.005, 0.05, L"Trapezoid bottom",       0.8,  1.2 },
+        { L"linearityCorrectionX", &WarpParams::linearityCorrectionX, 1.0, 0.01,  none, L"Linearity correction X", 0.5,  1.5 },
+        { L"linearityCorrectionY", &WarpParams::linearityCorrectionY, 1.0, 0.01,  none, L"Linearity correction Y", 0.5,  1.5 },
+        { L"anamorphicFactor",     &WarpParams::anamorphicFactor,     1.0, 0.01,  0.25, L"Anamorphic factor",      1.0,  2.0 },
     };
     return table;
 }

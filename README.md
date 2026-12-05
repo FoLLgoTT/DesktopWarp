@@ -10,7 +10,8 @@ The geometry formula is a 1:1 port of `main()` from
 *Built-in test pattern (Ctrl+Alt+Shift+T) with `distortionFactorX=0.05`, `distortionFactorY=0.08`, `distortionBowY=1.1`.
 The mouse pointer is warped together with the desktop.*
 
-`DesktopWarp.exe` works with any DirectX 11 GPU (NVIDIA, AMD, Intel), uses exactly the shader's bicubic filter
+`DesktopWarp.exe` works with any DirectX 11 GPU (NVIDIA, AMD, Intel), uses the shader's bicubic filter
+(widened where the warp shrinks the image, see [Image quality](#image-quality)), supports HDR desktops
 and adds about one frame of latency. It runs in the tray and is configured with `DesktopWarp.ini`.
 
 ## How it works
@@ -37,7 +38,7 @@ Start `DesktopWarp.exe`. It runs in the notification area (tray); right-click op
 |---|---|
 | Ctrl+Alt+Shift+W | Warp on/off |
 | Ctrl+Alt+Shift+T | Test pattern (grid, circle, cross, red frame) on/off |
-| Ctrl+Alt+Shift+K | Open the calibration console |
+| Ctrl+Alt+Shift+K | Open the calibration |
 | Ctrl+Alt+Shift+Q | Quit |
 
 Changes to `DesktopWarp.ini` are applied automatically; the tray menu also has "Edit configuration".
@@ -50,7 +51,7 @@ DesktopWarp [options]
                         %APPDATA%\DesktopWarp\DesktopWarp.ini if that folder is read-only)
   --display <d>         number from --list or GDI name, e.g. \\.\DISPLAY2 (otherwise [Settings] display)
   --canvas <c>          warp reference: auto, desktop or e.g. 3840x2160 (otherwise [Settings] canvas)
-  --calibrate           start with the calibration console
+  --calibrate           start with the calibration
   --<parameter> <value> override a parameter at startup, e.g. --distortionFactorX 0.05
   --log <file>          write messages to a file
   --selftest            function test: click-through, mouse pointer, capture exclusion, frame rate
@@ -65,7 +66,10 @@ version. If the overlay starts before the display is ready, it retries automatic
 
 ## Calibration
 
-The calibration console (`--calibrate`, hotkey or tray menu) applies every change immediately:
+The calibration (`--calibrate`, hotkey or tray menu) shows an on-screen display directly in the overlay. It is drawn
+into the desktop image before the warp, so it appears on the screen exactly like the desktop and stays readable while you
+correct the geometry. Each parameter is shown as a bar over its usual range, filled from the default value (marked) to
+the current one. Every change is applied immediately:
 
 | Key | Function |
 |---|---|
@@ -73,11 +77,14 @@ The calibration console (`--calibrate`, hotkey or tray menu) applies every chang
 | Left/Right | change value (Shift = finer, Ctrl = coarser) |
 | R / 0 | reset the parameter / all parameters |
 | T | test pattern on/off |
-| W | warp on/off (comparison) |
+| W | warp on/off (shows the unwarped image for comparison) |
 | S | save the values to the INI |
-| Q / Esc | close the console, the warp stays active |
+| P | move the panel (center, top, bottom) |
+| Q / Esc | close the calibration, the warp stays active |
 
-The console itself is warped, like everything else on the monitor.
+While the calibration is open, these keys belong to it and do not reach other programs; all other keys work as usual,
+as do combinations with Alt or the Windows key (e.g. the hotkeys above, Alt+Tab). Closing the calibration switches the
+test pattern off and the warp on again.
 Calibrate at the native resolution if possible: the test pattern then covers the whole canvas.
 
 ## Virtual resolutions and black bars (canvas)
@@ -94,7 +101,7 @@ This way the same values fit every resolution.
 | `desktop` | Warp relative to the desktop only (previous behavior) |
 | `3840x2160` | Fixed canvas, the desktop sits unscaled in the center. For the case that the projector centers instead of the GPU |
 
-Detection runs every second and on every mode change. The current mapping is shown in the log and in the calibration console,
+Detection runs every second and on every mode change. The current mapping is shown in the log and in the calibration display,
 e.g. `Canvas 3840x2160, desktop 2560x1600 at 640,280 (no scaling, centered)`.
 If the driver sends a smaller resolution directly as the signal (e.g. 1920x1080) and the projector scales it to the full area,
 the canvas equals the desktop again. This is correct because the formula works with normalized coordinates.
@@ -112,17 +119,49 @@ vertically instead, enter its aspect ratio change as well (e.g. 1/0.75 = 1.33). 
 
 - The warp stays relative to the native canvas (the full output signal); the squeeze is applied on top of it,
   so the geometry values do not change when the factor changes. The mouse pointer follows, clicks hit what is visible.
-- The factor can be set in the INI, with `--anamorphicFactor 1.33` or in the calibration console (and saved with S).
+- The factor can be set in the INI, with `--anamorphicFactor 1.33` or in the calibration display (and saved with S).
 - The test pattern is not squeezed, so it still covers the whole canvas for the geometry calibration. Only its circle
   is drawn squeezed: it looks round on the screen when the factor is right.
 
 Video players scale for the lens themselves. While one of the programs in `[Settings] anamorphicOffProcesses` runs,
 the squeeze is switched off automatically and switched on again when they exit (checked once per second, shown in the
-log and the calibration console):
+log and the calibration display):
 
 ```ini
 anamorphicOffProcesses=mpc-hc64.exe, mpc-hc.exe, mpc-be64.exe, mpc-be.exe, mpv.exe   ; default; comma separated, ".exe" optional, empty = never
 ```
+
+## HDR
+
+With HDR switched on in Windows, the desktop is captured and shown as linear scRGB (16-bit float): HDR videos and
+games keep their full brightness and color range through the warp. `[Settings] hdr=off` uses the 8-bit capture
+instead, which Windows delivers tone mapped (changing it rebuilds the overlay).
+
+- The mouse pointer and the test pattern are drawn at the "SDR content brightness" set in the Windows HDR settings
+  (read every second).
+- `--snapshot` writes an SDR image: everything brighter than SDR white is clipped.
+- Switching HDR on or off while DesktopWarp runs is detected (mode change or changed capture format): the overlay
+  rebuilds itself automatically in the new mode.
+- The current state is shown in the tray tooltip (e.g. `active on \\.\DISPLAY1, HDR, SDR white 240 nits`,
+  `HDR display in 8 bit` or `SDR`), in the `HDR:` line of the calibration display and in the log.
+
+## Image quality
+
+The filter is the bicubic filter of `warping.hlsl`. Where the warp shrinks the image, for example with the
+anamorphic squeeze (1.33 source pixels per output pixel) or a barrel correction, a fixed 4x4 filter would skip
+source pixels: fine text and patterns would flicker and show moiré. With `[Settings] antiAliasing=on` (default) the
+filter is widened in these areas by the local shrink factor (per axis, up to 3) so that it covers every source pixel.
+A slight shrink up to 10 % (typical for a curved screen) hardly aliases and keeps the original filter; above it the
+filter widens gradually and reaches the full shrink factor at 1.5. Where the warp does not shrink the image, the result
+is exactly the original filter. `antiAliasing=off` always uses the 4x4 filter.
+
+GPU time per frame at 3840x2160 on an RTX 3060 Ti (rendering only happens when the image changes):
+
+| Warp | `antiAliasing=off` | `on` |
+|---|---|---|
+| curved screen or barrel correction only | 0.76 ms | 0.76 ms |
+| curved screen + anamorphic 1.33 | 0.66 ms | 0.95 ms |
+| curved screen + anamorphic 2.0 | 0.56 ms | 1.51 ms |
 
 ## Start menu and taskbar (UIAccess)
 
@@ -173,7 +212,7 @@ programs. The log shows `Window band: UIAccess` when it works.
   The overlay rebuilds itself automatically afterwards.
 - Copy-protected content (DRM videos, e.g. Netflix in the browser) appears black in the capture.
 - Exclusive fullscreen in games bypasses the overlay. Borderless windows or "fullscreen optimizations" work.
-- HDR and rotated monitors (portrait) are not supported.
+- Rotated monitors (portrait) are not supported.
 - Animated mouse pointers (busy spinner) are drawn as a still image.
 - If the program exits unexpectedly, Windows restores the mouse pointer by itself.
 
@@ -188,6 +227,8 @@ ctest --test-dir build
 ```
 
 This builds `DesktopWarp.exe` and the UIAccess variant `DesktopWarpUIA.exe` (see above).
+The shader `overlay/Warp.hlsl` is compiled at build time with `fxc` from the Windows SDK (part of the C++ workload)
+and embedded into the exe, so the program does not compile it at startup.
 Alternatively, open the folder in Visual Studio (CMake project). `DesktopWarp.ini` is copied next to the exe on the first build. An existing, calibrated INI there is never overwritten.
 
 The icon (a curved projection screen) `res/DesktopWarp.ico` is generated by `res/MakeIcon.ps1`
@@ -197,7 +238,8 @@ Tests:
 
 - `WarpMathTests` checks the CPU port of the formula.
 - `WarpShaderTests` renders the shader with the D3D11 software rasterizer (WARP) over a texture that contains its own
-  coordinates. It checks the mapping against the CPU formula, the black border, canvas letterboxing/pillarboxing and the mouse pointer compositing.
+  coordinates. It checks the mapping against the CPU formula, the black border, canvas letterboxing/pillarboxing,
+  the anti-aliasing filter and the mouse pointer compositing in SDR and HDR.
 
 The shader parameters `widthNative`/`heightNative` are omitted. The native resolution of the monitor is always used (shader zoom = 1).
 

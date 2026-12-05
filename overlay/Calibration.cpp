@@ -1,37 +1,26 @@
 #include "Calibration.h"
 
 #include "Config.h"
-#include "CursorHider.h"
 #include "Log.h"
-#include "resource.h"
-
-#include <Windows.h>
 
 #include <algorithm>
 #include <cmath>
-#include <vector>
+#include <future>
 
 namespace
 {
+    // The hook procedure has no context parameter; only one calibration runs at a time.
+    std::atomic<Calibration*> g_active{ nullptr };
+
     double ClampParam(const ParamInfo& info, double value)
     {
         value = std::round(value * 1e6) / 1e6;
         return std::max(value, info.minimum);
     }
 
-    BOOL WINAPI ConsoleCtrlHandler(DWORD type)
+    bool KeyDown(int vk)
     {
-        if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT)
-            return TRUE;
-        // Closing the console window terminates the process: make sure the cursor comes back.
-        CursorHider::EmergencyShow();
-        return FALSE;
-    }
-
-    void Write(HANDLE out, const std::wstring& text)
-    {
-        DWORD written = 0;
-        WriteConsoleW(out, text.c_str(), static_cast<DWORD>(text.size()), &written, nullptr);
+        return (GetAsyncKeyState(vk) & 0x8000) != 0;
     }
 }
 
@@ -47,185 +36,245 @@ Calibration::~Calibration()
 
 bool Calibration::Start(std::wstring& error)
 {
-    // Detach from a parent console, if any (its shell reads the same input); the log goes there again afterwards.
-    LogSuspendConsole();
-    FreeConsole();
-    if (!AllocConsole())
+    Calibration* expected = nullptr;
+    if (!g_active.compare_exchange_strong(expected, this))
     {
-        LogResumeConsole();
-        error = L"Could not open the console.";
+        error = L"The calibration is already running.";
         m_finished = true;
         return false;
     }
-    SetConsoleTitleW(L"DesktopWarp Calibration");
-    SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
-    if (HWND console = GetConsoleWindow())
+    std::promise<bool> started;
+    auto result = started.get_future();
+    m_thread = std::thread([this, &started] {
+        m_threadId = GetCurrentThreadId();
+        m_hook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardProc, GetModuleHandleW(nullptr), 0);
+        started.set_value(m_hook != nullptr);
+        if (m_hook)
+            ThreadMain();
+    });
+    if (!result.get())
     {
-        const HINSTANCE instance = GetModuleHandleW(nullptr);
-        const UINT dpi = GetDpiForSystem();
-        auto icon = [&](int metricX, int metricY) {
-            return LoadImageW(instance, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON, GetSystemMetricsForDpi(metricX, dpi),
-                              GetSystemMetricsForDpi(metricY, dpi), LR_SHARED);
-        };
-        SendMessageW(console, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(icon(SM_CXSMICON, SM_CYSMICON)));
-        SendMessageW(console, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(icon(SM_CXICON, SM_CYICON)));
-        if (HMENU menu = GetSystemMenu(console, FALSE))
-            DeleteMenu(menu, SC_CLOSE, MF_BYCOMMAND);
-        SetForegroundWindow(console);
+        m_thread.join();
+        g_active = nullptr;
+        error = L"Could not install the keyboard hook for the calibration: " + HrText(HRESULT_FROM_WIN32(GetLastError()));
+        m_finished = true;
+        return false;
     }
-    m_thread = std::thread(&Calibration::ThreadMain, this);
     return true;
 }
 
 void Calibration::Stop()
 {
-    m_stop = true;
-    if (m_thread.joinable())
-        m_thread.join();
+    if (!m_thread.joinable())
+        return;
+    if (!m_finished)
+        PostThreadMessageW(m_threadId, WM_QUIT, 0, 0);
+    m_thread.join();
+}
+
+bool Calibration::IsCalibrationKey(DWORD vk)
+{
+    switch (vk)
+    {
+    case VK_UP:
+    case VK_DOWN:
+    case VK_LEFT:
+    case VK_RIGHT:
+    case 'R':
+    case '0':
+    case VK_NUMPAD0:
+    case 'T':
+    case 'W':
+    case 'S':
+    case 'P':
+    case 'Q':
+    case VK_ESCAPE:
+        return true;
+    default:
+        return false;
+    }
+}
+
+LRESULT CALLBACK Calibration::KeyboardProc(int code, WPARAM wParam, LPARAM lParam)
+{
+    Calibration* self = g_active;
+    if (code == HC_ACTION && self)
+    {
+        const auto* key = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
+        // Combinations with Alt or the Windows key pass through (global hotkeys such as Ctrl+Alt+Shift+K, Alt+Tab).
+        const bool passThrough = (key->flags & LLKHF_ALTDOWN) || KeyDown(VK_LWIN) || KeyDown(VK_RWIN);
+        if (!passThrough && IsCalibrationKey(key->vkCode))
+        {
+            if (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN)
+                self->HandleKey(key->vkCode);
+            return 1;  // swallow key down and up: the key belongs to the calibration while it is open
+        }
+    }
+    return CallNextHookEx(nullptr, code, wParam, lParam);
+}
+
+void Calibration::HandleKey(DWORD vk)
+{
+    const auto& table = GetParamTable();
+    const ParamInfo& info = table[m_selected];
+    const bool shift = KeyDown(VK_SHIFT);
+    const bool ctrl = KeyDown(VK_CONTROL);
+    {
+        std::lock_guard lock(m_state.mutex);
+        const unsigned before = m_state.version;
+        switch (vk)
+        {
+        case VK_UP:
+            m_selected = (m_selected + table.size() - 1) % table.size();
+            break;
+        case VK_DOWN:
+            m_selected = (m_selected + 1) % table.size();
+            break;
+        case VK_LEFT:
+        case VK_RIGHT:
+        {
+            double step = info.step * (shift ? 0.1 : 1.0) * (ctrl ? 10.0 : 1.0);
+            if (vk == VK_LEFT)
+                step = -step;
+            m_state.params.*info.member = ClampParam(info, m_state.params.*info.member + step);
+            ++m_state.version;
+            break;
+        }
+        case 'R':
+            m_state.params.*info.member = info.defaultValue;
+            ++m_state.version;
+            break;
+        case '0':
+        case VK_NUMPAD0:
+            m_state.params = WarpParams{};
+            ++m_state.version;
+            break;
+        case 'T':
+            m_state.testPattern = !m_state.testPattern;
+            ++m_state.version;
+            break;
+        case 'W':
+            m_state.enabled = !m_state.enabled;
+            ++m_state.version;
+            break;
+        case 'S':
+        {
+            std::wstring error;
+            m_message = SaveParams(m_configPath, m_state.params, error) ? L"Saved to " + m_configPath : error;
+            break;
+        }
+        case 'P':
+            m_position = (m_position + 1) % 3;
+            break;
+        case 'Q':
+        case VK_ESCAPE:
+            m_close = true;
+            break;
+        default:
+            break;
+        }
+        if (m_state.version != before)
+            m_message.clear();
+    }
+    UpdateOsd();
+}
+
+void Calibration::UpdateOsd()
+{
+    using Kind = OsdLine::Kind;
+    std::lock_guard lock(m_state.mutex);
+    const auto& table = GetParamTable();
+    std::vector<OsdLine> lines;
+    auto add = [&](Kind kind, std::wstring text = {}) {
+        OsdLine line;
+        line.kind = kind;
+        line.text = std::move(text);
+        lines.push_back(std::move(line));
+    };
+
+    std::wstring display = m_state.display.empty() ? m_displayName : m_state.display;
+    if (display.rfind(L"\\\\.\\", 0) == 0)
+        display.erase(0, 4);
+    add(Kind::Title, L"DesktopWarp calibration \x2013 " + display);
+    if (!m_state.canvasInfo.empty())
+        add(Kind::Hint, m_state.canvasInfo);
+    add(Kind::Hint, L"HDR: " + (m_state.hdrInfo.empty() ? std::wstring(L"-") : m_state.hdrInfo));
+    add(Kind::Gap);
+    for (size_t i = 0; i < table.size(); ++i)
+    {
+        const ParamInfo& info = table[i];
+        const double v = m_state.params.*info.member;
+        const double range = info.barMaximum - info.barMinimum;
+        // value with 2 to 4 decimals
+        wchar_t text[32];
+        swprintf_s(text, L"%.4f", v);
+        std::wstring value = text;
+        while (value.size() > 4 && value.back() == L'0' && value[value.size() - 3] != L'.')
+            value.pop_back();
+        OsdLine line;
+        line.kind = Kind::Param;
+        line.text = info.label;
+        line.value = value;
+        line.bar = static_cast<float>(std::clamp((v - info.barMinimum) / range, 0.0, 1.0));
+        line.origin = static_cast<float>(std::clamp((info.defaultValue - info.barMinimum) / range, 0.0, 1.0));
+        line.selected = i == m_selected;
+        lines.push_back(std::move(line));
+    }
+    add(Kind::Gap);
+    std::wstring status = L"Warp: ";
+    status += m_state.enabled ? L"on" : L"OFF (unwarped for comparison)";
+    status += L"     Test pattern: ";
+    status += m_state.testPattern ? L"on" : L"off";
+    if (m_state.params.anamorphicFactor != 1.0)
+        status += L"     Anamorphic: " + (m_state.anamorphicPausedBy.empty() ? std::wstring(L"on") : L"off while " + m_state.anamorphicPausedBy + L" runs");
+    add(Kind::Text, status);
+    if (!m_message.empty())
+        add(Kind::Text, m_message);
+    add(Kind::Gap);
+    add(Kind::Hint, L"\x2191\x2193 select     \x2190\x2192 change (Shift fine, Ctrl coarse)     R reset     0 reset all");
+    add(Kind::Hint, L"T test pattern     W warp on/off     S save     P move panel     Esc close");
+    m_state.osd = std::move(lines);
+    m_state.osdPosition = m_position;
 }
 
 void Calibration::ThreadMain()
 {
-    HANDLE in = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-    HANDLE out = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-    SetConsoleMode(out, ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
-    SetConsoleMode(in, ENABLE_EXTENDED_FLAGS);
+    unsigned shownVersion = m_state.version;
+    UpdateOsd();
 
-    const auto& table = GetParamTable();
-    size_t selected = 0;
-    std::wstring message;
-    unsigned shownVersion = ~0u;
-    bool redraw = true;
-
-    while (!m_stop)
+    bool quit = false;
+    while (!quit && !m_close)
     {
-        if (redraw || m_state.version != shownVersion)
+        // the hook procedure is called while this thread waits for and processes messages
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, 100, QS_ALLINPUT);
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
         {
-            WarpParams params;
-            bool enabled, testPattern;
-            std::wstring canvasInfo, anamorphicPausedBy;
-            {
-                std::lock_guard lock(m_state.mutex);
-                params = m_state.params;
-                enabled = m_state.enabled;
-                testPattern = m_state.testPattern;
-                canvasInfo = m_state.canvasInfo;
-                anamorphicPausedBy = m_state.anamorphicPausedBy;
-                shownVersion = m_state.version;
-            }
-            std::wstring screen = L"\x1b[2J\x1b[H\x1b[?25l";
-            screen += L"DesktopWarp Calibration - " + m_displayName + L"\r\n" + m_configPath + L"\r\n" + canvasInfo + L"\r\n\r\n";
-            screen += L"  Up/Down       select parameter\r\n";
-            screen += L"  Left/Right    change value (Shift = fine, Ctrl = coarse)\r\n";
-            screen += L"  R  reset parameter            0  reset all\r\n";
-            screen += L"  T  test pattern on/off        W  warp on/off\r\n";
-            screen += L"  S  save to INI                Q/Esc  close calibration\r\n\r\n";
-            for (size_t i = 0; i < table.size(); ++i)
-            {
-                wchar_t line[128];
-                swprintf_s(line, L"%s %-22s %10.4f\r\n", i == selected ? L" >" : L"  ", table[i].name, params.*table[i].member);
-                screen += line;
-            }
-            screen += L"\r\n  Warp: ";
-            screen += enabled ? L"on" : L"OFF";
-            screen += L"    Test pattern: ";
-            screen += testPattern ? L"on" : L"off";
-            if (params.anamorphicFactor != 1.0)
-                screen += L"    Anamorphic: " + (anamorphicPausedBy.empty() ? std::wstring(L"on") : L"off while " + anamorphicPausedBy + L" runs");
-            screen += L"\r\n\r\n" + message;
-            Write(out, screen);
-            redraw = false;
+            if (msg.message == WM_QUIT)
+                quit = true;
+            DispatchMessageW(&msg);
         }
-
-        if (WaitForSingleObject(in, 100) != WAIT_OBJECT_0)
-            continue;
-        INPUT_RECORD records[16];
-        DWORD count = 0;
-        if (!ReadConsoleInputW(in, records, ARRAYSIZE(records), &count))
-            break;
-
-        bool close = false;
-        for (DWORD r = 0; r < count; ++r)
+        // changes from elsewhere: tray menu, hotkeys, configuration file, canvas, HDR
+        if (m_state.version != shownVersion)
         {
-            if (records[r].EventType != KEY_EVENT || !records[r].Event.KeyEvent.bKeyDown)
-                continue;
-            const auto& key = records[r].Event.KeyEvent;
-            const bool shift = key.dwControlKeyState & SHIFT_PRESSED;
-            const bool ctrl = key.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED);
-            const ParamInfo& info = table[selected];
-            redraw = true;
-
-            std::lock_guard lock(m_state.mutex);
-            const unsigned before = m_state.version;
-            switch (key.wVirtualKeyCode)
-            {
-            case VK_UP:
-                selected = (selected + table.size() - 1) % table.size();
-                break;
-            case VK_DOWN:
-                selected = (selected + 1) % table.size();
-                break;
-            case VK_LEFT:
-            case VK_RIGHT:
-            {
-                double step = info.step * (shift ? 0.1 : 1.0) * (ctrl ? 10.0 : 1.0);
-                if (key.wVirtualKeyCode == VK_LEFT)
-                    step = -step;
-                m_state.params.*info.member = ClampParam(info, m_state.params.*info.member + step);
-                ++m_state.version;
-                break;
-            }
-            case 'R':
-                m_state.params.*info.member = info.defaultValue;
-                ++m_state.version;
-                break;
-            case '0':
-            case VK_NUMPAD0:
-                m_state.params = WarpParams{};
-                ++m_state.version;
-                break;
-            case 'T':
-                m_state.testPattern = !m_state.testPattern;
-                ++m_state.version;
-                break;
-            case 'W':
-                m_state.enabled = !m_state.enabled;
-                ++m_state.version;
-                break;
-            case 'S':
-            {
-                std::wstring error;
-                message = SaveParams(m_configPath, m_state.params, error) ? L"Saved." : error;
-                break;
-            }
-            case 'Q':
-            case VK_ESCAPE:
-                close = true;
-                break;
-            default:
-                redraw = false;
-                break;
-            }
-            if (m_state.version != before)
-                message.clear();
+            shownVersion = m_state.version;
+            UpdateOsd();
         }
-        if (close)
-            break;
     }
 
+    UnhookWindowsHookEx(m_hook);
+    m_hook = nullptr;
+    g_active = nullptr;
     {
+        // leave the normal view: OSD and test pattern off, warp on again (W only compares while calibrating)
         std::lock_guard lock(m_state.mutex);
-        if (m_state.testPattern)
+        m_state.osd.clear();
+        if (m_state.testPattern || !m_state.enabled)
         {
             m_state.testPattern = false;
+            m_state.enabled = true;
             ++m_state.version;
         }
     }
-    Write(out, L"\x1b[?25h");
-    CloseHandle(in);
-    CloseHandle(out);
-    SetConsoleCtrlHandler(ConsoleCtrlHandler, FALSE);
-    FreeConsole();
-    LogResumeConsole();
     m_finished = true;
 }

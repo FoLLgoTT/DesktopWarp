@@ -2,6 +2,8 @@
 
 #include "Log.h"
 
+#include <dxgi1_6.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -113,6 +115,30 @@ namespace
         return false;
     }
 
+    float HalfToFloat(uint16_t h)
+    {
+        const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+        const uint32_t exponent = (h >> 10) & 0x1Fu;
+        const uint32_t mantissa = h & 0x3FFu;
+        if (exponent == 0)  // zero / subnormal
+        {
+            const float value = std::ldexp(static_cast<float>(mantissa), -24);
+            return sign ? -value : value;
+        }
+        const uint32_t bits = exponent == 31 ? (sign | 0x7F800000u | (mantissa << 13)) : (sign | ((exponent + 112) << 23) | (mantissa << 13));
+        float value;
+        std::memcpy(&value, &bits, sizeof(value));
+        return value;
+    }
+
+    // Linear scRGB value relative to SDR white -> 8-bit sRGB (highlights above SDR white are clipped).
+    uint8_t LinearToSrgb8(float value)
+    {
+        value = std::clamp(value, 0.0f, 1.0f);
+        const float srgb = value <= 0.0031308f ? value * 12.92f : 1.055f * std::pow(value, 1.0f / 2.4f) - 0.055f;
+        return static_cast<uint8_t>(std::lround(srgb * 255.0f));
+    }
+
     // Renders the cursor with GDI over a black and over a white background into 32 bpp DIBs.
     bool RenderCursorBitmaps(HCURSOR cursor, int width, int height, std::vector<uint8_t>& overBlack, std::vector<uint8_t>& overWhite)
     {
@@ -219,7 +245,7 @@ Overlay::~Overlay()
         DestroyWindow(m_hwnd);
 }
 
-bool Overlay::Init(const OutputInfo& output, std::wstring& error)
+bool Overlay::Init(const OutputInfo& output, bool allowHdr, std::wstring& error)
 {
     m_output = output;
     m_width = static_cast<unsigned>(output.rect.right - output.rect.left);
@@ -250,6 +276,10 @@ bool Overlay::Init(const OutputInfo& output, std::wstring& error)
     }
     if (!m_pass.Init(m_device.Get(), error))
         return false;
+    std::wstring osdError;
+    m_osdAvailable = m_osd.Init(m_device.Get(), osdError);
+    if (!m_osdAvailable)
+        Log(L"Warning: no on-screen display for the calibration: " + osdError);
 
     ComPtr<IDXGIOutput1> output1;
     if (FAILED(dxgiOutput.As(&output1)))
@@ -257,7 +287,25 @@ bool Overlay::Init(const OutputInfo& output, std::wstring& error)
         error = L"IDXGIOutput1 not available.";
         return false;
     }
-    hr = output1->DuplicateOutput(m_device.Get(), &m_duplication);
+    // HDR desktop (advanced color): capture it unchanged as linear scRGB. DuplicateOutput would tone map it to 8 bit.
+    bool hdrDesktop = false;
+    ComPtr<IDXGIOutput6> output6;
+    DXGI_OUTPUT_DESC1 desc1{};
+    if (SUCCEEDED(dxgiOutput.As(&output6)) && SUCCEEDED(output6->GetDesc1(&desc1)))
+        hdrDesktop = desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    ComPtr<IDXGIOutput5> output5;
+    if (allowHdr && hdrDesktop && SUCCEEDED(dxgiOutput.As(&output5)))
+    {
+        const DXGI_FORMAT formats[] = { DXGI_FORMAT_R16G16B16A16_FLOAT };
+        hr = output5->DuplicateOutput1(m_device.Get(), 0, ARRAYSIZE(formats), formats, &m_duplication);
+    }
+    else
+    {
+        if (hdrDesktop)
+            Log(allowHdr ? L"HDR desktop, but HDR capture is not available: captured tone mapped to 8 bit."
+                         : L"HDR desktop, HDR is switched off ([Settings] hdr=off): captured tone mapped to 8 bit.");
+        hr = output1->DuplicateOutput(m_device.Get(), &m_duplication);
+    }
     if (FAILED(hr))
     {
         error = L"Desktop Duplication not possible: " + HrText(hr);
@@ -277,6 +325,10 @@ bool Overlay::Init(const OutputInfo& output, std::wstring& error)
         error = L"Unexpected capture size.";
         return false;
     }
+    m_hdr = duplDesc.ModeDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    m_hdrDesktop = hdrDesktop;
+    if (m_hdr)
+        Log(L"HDR: desktop captured and shown as scRGB (FP16).");
 
     ComPtr<IDXGIDevice1> dxgiDevice;
     if (SUCCEEDED(m_device.As(&dxgiDevice)))
@@ -328,7 +380,7 @@ bool Overlay::CreateWindowAndSwapChain(std::wstring& error)
     DXGI_SWAP_CHAIN_DESC1 desc{};
     desc.Width = m_width;
     desc.Height = m_height;
-    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.Format = m_hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
     desc.SampleDesc.Count = 1;
     desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     desc.BufferCount = 2;
@@ -340,6 +392,19 @@ bool Overlay::CreateWindowAndSwapChain(std::wstring& error)
     {
         error = L"Could not create the swap chain: " + HrText(hr);
         return false;
+    }
+    if (m_hdr)
+    {
+        // linear scRGB: the composition shows the values exactly as captured
+        ComPtr<IDXGISwapChain3> swapChain3;
+        hr = m_swapChain.As(&swapChain3);
+        if (SUCCEEDED(hr))
+            hr = swapChain3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
+        if (FAILED(hr))
+        {
+            error = L"Could not set the scRGB color space of the swap chain: " + HrText(hr);
+            return false;
+        }
     }
 
     ComPtr<ID3D11Texture2D> backBuffer;
@@ -370,16 +435,25 @@ bool Overlay::CreateWindowAndSwapChain(std::wstring& error)
     return true;
 }
 
-bool Overlay::CopyFrame(IDXGIResource* resource, std::wstring& error)
+Overlay::Status Overlay::CopyFrame(IDXGIResource* resource, std::wstring& error)
 {
     ComPtr<ID3D11Texture2D> frame;
     if (FAILED(resource->QueryInterface(IID_PPV_ARGS(&frame))))
     {
         error = L"Captured image is not a texture.";
-        return false;
+        return Status::Failed;
     }
     D3D11_TEXTURE2D_DESC desc{};
     frame->GetDesc(&desc);
+
+    // The swap chain and the shader are set up for one format (FP16 scRGB or BGRA8 sRGB). If the capture format
+    // changes without losing the duplication (e.g. HDR switched on or off), the overlay has to be rebuilt.
+    const DXGI_FORMAT expected = m_hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
+    if (desc.Format != expected)
+    {
+        error = L"Capture format changed to " + std::to_wstring(desc.Format) + L" (HDR switched on or off?).";
+        return Status::Lost;
+    }
 
     D3D11_TEXTURE2D_DESC current{};
     if (m_desktop)
@@ -404,14 +478,12 @@ bool Overlay::CopyFrame(IDXGIResource* resource, std::wstring& error)
         {
             error = L"Could not create the desktop texture: " + HrText(hr);
             m_desktop.Reset();
-            return false;
+            return Status::Failed;
         }
-        if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM)
-            Log(L"Note: capture format " + std::to_wstring(desc.Format) + L" (expected BGRA8).");
     }
     m_context->CopyResource(m_desktop.Get(), frame.Get());
     ++m_framesCaptured;
-    return true;
+    return Status::Ok;
 }
 
 Overlay::Status Overlay::Capture(unsigned waitMs, bool& changed, std::wstring& error)
@@ -435,17 +507,17 @@ Overlay::Status Overlay::Capture(unsigned waitMs, bool& changed, std::wstring& e
     if (info.PointerShapeBufferSize > 0)
         m_cursorShapeChanged = true;
 
-    bool ok = true;
+    Status status = Status::Ok;
     // TotalMetadataBufferSize > 0 means dirty/move rects, i.e. real desktop changes
     // (our own presents are excluded from capture and produce frames without changes).
     if (!m_desktop || (info.LastPresentTime.QuadPart != 0 && info.TotalMetadataBufferSize > 0))
     {
-        ok = CopyFrame(resource.Get(), error);
-        changed = ok;
+        status = CopyFrame(resource.Get(), error);
+        changed = status == Status::Ok;
     }
     resource.Reset();
     m_duplication->ReleaseFrame();
-    return ok ? Status::Ok : Status::Failed;
+    return status;
 }
 
 const Overlay::CursorImage* Overlay::GetCursorImage(HCURSOR cursor)
@@ -561,6 +633,15 @@ bool Overlay::UpdateCursor()
     return changed;
 }
 
+void Overlay::SetOsd(const std::vector<OsdLine>& lines, int position)
+{
+    if (lines == m_osdLines && position == m_osdPosition)
+        return;
+    m_osdLines = lines;
+    m_osdPosition = position;
+    m_osdDirty = true;
+}
+
 void Overlay::KeepTopmost(bool force)
 {
     const ULONGLONG now = GetTickCount64();
@@ -574,7 +655,7 @@ Overlay::Status Overlay::RenderAndPresent(const WarpConstants& constants, std::w
 {
     const bool cursor = constants.cursorEnabled > 0.5f && m_cursor;
     m_pass.Draw(m_context.Get(), m_target.Get(), m_width, m_height, m_desktopView.Get(), cursor ? m_cursor->color.Get() : nullptr,
-                cursor ? m_cursor->factor.Get() : nullptr, constants);
+                cursor ? m_cursor->factor.Get() : nullptr, constants, constants.osdEnabled > 0.5f ? m_osd.View() : nullptr);
     const HRESULT hr = m_swapChain->Present(1, 0);
     if (FAILED(hr))
     {
@@ -606,9 +687,39 @@ Overlay::Status Overlay::Tick(const WarpParams& params, bool testPattern, unsign
 
     const bool cursorChanged = UpdateCursor();
 
+    const bool osdChanged = m_osdDirty;
+    if (m_osdDirty)
+    {
+        m_osdDirty = false;
+        m_osdVisible = false;
+        if (m_osdAvailable && !m_osdLines.empty())
+        {
+            std::wstring osdError;
+            const float fontSize = std::max(12.0f, std::round(m_height / 80.0f));
+            m_osdVisible = m_osd.Render(m_osdLines, fontSize, osdError);
+            if (!m_osdVisible)
+                Log(L"On-screen display: " + osdError);
+        }
+    }
+
     WarpConstants c = MakeWarpConstants(params, m_width, m_height);
     ::SetCanvas(c, m_canvas);
     c.testPattern = testPattern ? 1.0f : 0.0f;
+    c.hdr = m_hdr ? 1.0f : 0.0f;
+    c.sdrWhite = m_hdr ? m_sdrWhite : 1.0f;
+    c.antiAliasing = m_antiAliasing ? 1.0f : 0.0f;
+    if (m_osdVisible)
+    {
+        // centered horizontally; vertically centered, near the top or near the bottom of the desktop
+        const float w = static_cast<float>(m_osd.Width()), h = static_cast<float>(m_osd.Height());
+        const float margin = std::round(m_height / 12.0f);
+        const float y = m_osdPosition == 1 ? margin : m_osdPosition == 2 ? m_height - h - margin : std::round((m_height - h) / 2.0f);
+        c.osdEnabled = 1.0f;
+        c.osdMinX = std::round((m_width - w) / 2.0f);
+        c.osdMinY = std::max(y, 0.0f);
+        c.osdMaxX = c.osdMinX + w;
+        c.osdMaxY = c.osdMinY + h;
+    }
     if (m_cursorHandle && m_cursor)
     {
         const float ox = static_cast<float>(m_cursorPos.x - m_output.rect.left - m_cursor->hotspot.x);
@@ -624,7 +735,7 @@ Overlay::Status Overlay::Tick(const WarpParams& params, bool testPattern, unsign
         c.cursorInvTexY = 1.0f / m_cursor->height;
     }
 
-    if (changed || cursorChanged || !m_rendered || std::memcmp(&c, &m_lastConstants, sizeof(c)) != 0)
+    if (changed || cursorChanged || osdChanged || !m_rendered || std::memcmp(&c, &m_lastConstants, sizeof(c)) != 0)
     {
         const Status s = RenderAndPresent(c, error);
         if (s != Status::Ok)
@@ -643,9 +754,9 @@ bool Overlay::ProbeCaptureExclusion(bool& excluded, std::wstring& error)
     }
     D3D11_TEXTURE2D_DESC desc{};
     m_desktop->GetDesc(&desc);
-    if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM)
+    if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT)
     {
-        error = L"Capture format is not BGRA8, test not possible.";
+        error = L"Capture format is neither BGRA8 nor FP16, test not possible.";
         return false;
     }
 
@@ -686,8 +797,18 @@ bool Overlay::ProbeCaptureExclusion(bool& excluded, std::wstring& error)
         error = L"Could not read the pixel.";
         return false;
     }
-    const uint8_t* px = static_cast<const uint8_t*>(mapped.pData);  // BGRA
-    const bool magenta = px[0] > 200 && px[1] < 60 && px[2] > 200;
+    bool magenta = false;
+    if (desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT)
+    {
+        const uint16_t* px = static_cast<const uint16_t*>(mapped.pData);  // RGBA, linear scRGB
+        const float r = HalfToFloat(px[0]), g = HalfToFloat(px[1]), b = HalfToFloat(px[2]);
+        magenta = r > 0.5f && b > 0.5f && g < 0.25f * std::min(r, b);
+    }
+    else
+    {
+        const uint8_t* px = static_cast<const uint8_t*>(mapped.pData);  // BGRA
+        magenta = px[0] > 200 && px[1] < 60 && px[2] > 200;
+    }
     m_context->Unmap(staging.Get(), 0);
 
     excluded = !magenta;
@@ -707,7 +828,7 @@ bool Overlay::SaveSnapshot(const std::wstring& path, std::wstring& error)
     td.Height = m_height;
     td.MipLevels = 1;
     td.ArraySize = 1;
-    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.Format = m_hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
     td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_RENDER_TARGET;
@@ -729,7 +850,7 @@ bool Overlay::SaveSnapshot(const std::wstring& path, std::wstring& error)
 
     const bool cursor = m_lastConstants.cursorEnabled > 0.5f && m_cursor;
     m_pass.Draw(m_context.Get(), rtv.Get(), m_width, m_height, m_desktopView.Get(), cursor ? m_cursor->color.Get() : nullptr,
-                cursor ? m_cursor->factor.Get() : nullptr, m_lastConstants);
+                cursor ? m_cursor->factor.Get() : nullptr, m_lastConstants, m_lastConstants.osdEnabled > 0.5f ? m_osd.View() : nullptr);
     m_context->CopyResource(staging.Get(), target.Get());
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (FAILED(m_context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
@@ -750,6 +871,9 @@ bool Overlay::SaveSnapshot(const std::wstring& path, std::wstring& error)
     bfh.bfOffBits = sizeof(bfh) + sizeof(bih);
     bfh.bfSize = bfh.bfOffBits + imageSize;
 
+    // HDR: the BMP is SDR, so the linear scRGB image is shown relative to SDR white (brighter parts are clipped).
+    std::vector<uint8_t> row(static_cast<size_t>(m_width) * 4);
+    const float invWhite = 1.0f / (m_lastConstants.sdrWhite > 0.0f ? m_lastConstants.sdrWhite : 1.0f);
     bool ok = false;
     HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file != INVALID_HANDLE_VALUE)
@@ -757,7 +881,22 @@ bool Overlay::SaveSnapshot(const std::wstring& path, std::wstring& error)
         DWORD written = 0;
         ok = WriteFile(file, &bfh, sizeof(bfh), &written, nullptr) && WriteFile(file, &bih, sizeof(bih), &written, nullptr);
         for (unsigned y = 0; y < m_height && ok; ++y)
-            ok = WriteFile(file, static_cast<const uint8_t*>(mapped.pData) + y * mapped.RowPitch, m_width * 4, &written, nullptr) != FALSE;
+        {
+            const uint8_t* line = static_cast<const uint8_t*>(mapped.pData) + y * mapped.RowPitch;
+            if (m_hdr)
+            {
+                const uint16_t* half = reinterpret_cast<const uint16_t*>(line);  // RGBA
+                for (unsigned x = 0; x < m_width; ++x)
+                {
+                    row[x * 4 + 0] = LinearToSrgb8(HalfToFloat(half[x * 4 + 2]) * invWhite);
+                    row[x * 4 + 1] = LinearToSrgb8(HalfToFloat(half[x * 4 + 1]) * invWhite);
+                    row[x * 4 + 2] = LinearToSrgb8(HalfToFloat(half[x * 4 + 0]) * invWhite);
+                    row[x * 4 + 3] = 255;
+                }
+                line = row.data();
+            }
+            ok = WriteFile(file, line, m_width * 4, &written, nullptr) != FALSE;
+        }
         CloseHandle(file);
     }
     m_context->Unmap(staging.Get(), 0);

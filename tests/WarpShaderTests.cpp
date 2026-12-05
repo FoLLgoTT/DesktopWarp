@@ -142,9 +142,77 @@ namespace
                     maxError, mismatches == 0 ? "ok" : "FAILED");
         return mismatches;
     }
-    // Cursor 4x4 at texel (10,20): left half opaque color c (k = 0), right half inverts the background (k = -1, c = 1).
-    int CursorTest(Gpu& gpu)
+    float SrgbToLinear(float c)
     {
+        return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+    }
+
+    // Anti-aliasing: one-pixel vertical stripes (0, 1, 0, 1, ...) squeezed by the anamorphic factor. Without the
+    // widened filter the 4x4 kernel skips stripes and the output alternates (aliasing/moire); with it the stripes
+    // average out to 0.5. Returns the largest deviation from 0.5 in the interior.
+    float StripeDeviation(Gpu& gpu, double anamorphicFactor, float antiAliasing)
+    {
+        std::vector<float> texels(kWidth * kHeight * 4, 0.0f);
+        for (unsigned y = 0; y < kHeight; ++y)
+        {
+            for (unsigned x = 0; x < kWidth; ++x)
+            {
+                texels[(y * kWidth + x) * 4 + 0] = static_cast<float>(x % 2);
+                texels[(y * kWidth + x) * 4 + 3] = 1.0f;
+            }
+        }
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = kWidth;
+        desc.Height = kHeight;
+        desc.MipLevels = desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_IMMUTABLE;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const D3D11_SUBRESOURCE_DATA init{ texels.data(), kWidth * 16, 0 };
+        ComPtr<ID3D11Texture2D> tex;
+        ComPtr<ID3D11ShaderResourceView> view;
+        if (FAILED(gpu.device->CreateTexture2D(&desc, &init, &tex)) || FAILED(gpu.device->CreateShaderResourceView(tex.Get(), nullptr, &view)))
+            return 1.0f;
+
+        WarpParams lens;
+        lens.anamorphicFactor = anamorphicFactor;
+        WarpConstants c = MakeWarpConstants(lens, kWidth, kHeight);
+        c.antiAliasing = antiAliasing;
+        gpu.pass.Draw(gpu.context.Get(), gpu.rtv.Get(), kWidth, kHeight, view.Get(), nullptr, nullptr, c);
+        gpu.context->CopyResource(gpu.staging.Get(), gpu.target.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(gpu.context->Map(gpu.staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+            return 1.0f;
+        float deviation = 0.0f;
+        // the squeezed desktop covers the middle 1/factor of the output; stay away from its edges
+        const unsigned margin = static_cast<unsigned>(kWidth * (1.0 - 1.0 / anamorphicFactor) / 2.0) + 10;
+        for (unsigned y = 10; y < kHeight - 10; ++y)
+        {
+            const float* row = reinterpret_cast<const float*>(static_cast<const char*>(mapped.pData) + y * mapped.RowPitch);
+            for (unsigned x = margin; x < kWidth - margin; ++x)
+                deviation = std::max(deviation, std::abs(row[x * 4] - 0.5f));
+        }
+        gpu.context->Unmap(gpu.staging.Get(), 0);
+        return deviation;
+    }
+
+    // 1.33: unrolled 6x4 filter, 1.8: filter with dynamic size
+    int AntiAliasingTest(Gpu& gpu, double anamorphicFactor)
+    {
+        const float plain = StripeDeviation(gpu, anamorphicFactor, 0.0f);
+        const float smooth = StripeDeviation(gpu, anamorphicFactor, 1.0f);
+        const bool ok = smooth < 0.1f && plain > 0.3f;
+        std::printf("anti-alias %.2f stripe deviation off %.3f, on %.3f  -> %s\n", anamorphicFactor, plain, smooth, ok ? "ok" : "FAILED");
+        return ok ? 0 : 1;
+    }
+
+    // Cursor 4x4 at texel (10,20): left half opaque color c (k = 0), right half inverts the background (k = -1, c = 1).
+    // HDR: the cursor colors are linearized and scaled to SDR white, the inversion works relative to SDR white.
+    int CursorTest(Gpu& gpu, bool hdr)
+    {
+        const float white = hdr ? 2.5f : 1.0f;
+        auto expected = [&](float srgb) { return hdr ? SrgbToLinear(srgb) * white : srgb; };
         uint8_t color[4 * 4 * 4];
         int8_t factor[4 * 4 * 4];
         for (int y = 0; y < 4; ++y)
@@ -186,6 +254,8 @@ namespace
         c.cursorMaxX = 14.0f;
         c.cursorMaxY = 24.0f;
         c.cursorInvTexX = c.cursorInvTexY = 0.25f;
+        c.hdr = hdr ? 1.0f : 0.0f;
+        c.sdrWhite = white;
         gpu.pass.Draw(gpu.context.Get(), gpu.rtv.Get(), kWidth, kHeight, gpu.source.Get(), colorView.Get(), factorView.Get(), c);
         gpu.context->CopyResource(gpu.staging.Get(), gpu.target.Get());
         D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -196,17 +266,79 @@ namespace
         };
         int failures = 0;
         const float* opaque = pixel(11, 21);
-        if (std::abs(opaque[0] - 64 / 255.0f) > 0.01f || std::abs(opaque[1] - 128 / 255.0f) > 0.01f || std::abs(opaque[2] - 192 / 255.0f) > 0.01f)
+        if (std::abs(opaque[0] - expected(64 / 255.0f)) > 0.01f || std::abs(opaque[1] - expected(128 / 255.0f)) > 0.01f ||
+            std::abs(opaque[2] - expected(192 / 255.0f)) > 0.01f)
             ++failures;
         const float* inverted = pixel(12, 22);
         const float bgX = 12.5f / kWidth, bgY = 22.5f / kHeight;
-        if (std::abs(inverted[0] - (1.0f - bgX)) > 0.01f || std::abs(inverted[1] - (1.0f - bgY)) > 0.01f || std::abs(inverted[2]) > 0.01f)
+        // background blue = 1.0: inverted to 0 in SDR, to white - 1 in HDR
+        if (std::abs(inverted[0] - (white - bgX)) > 0.01f || std::abs(inverted[1] - (white - bgY)) > 0.01f ||
+            std::abs(inverted[2] - (white - 1.0f)) > 0.01f)
             ++failures;
         const float* outside = pixel(14, 22);
         if (std::abs(outside[0] - 14.5f / kWidth) > 1e-4f || std::abs(outside[1] - bgY) > 1e-4f)
             ++failures;
         gpu.context->Unmap(gpu.staging.Get(), 0);
-        std::printf("cursor         -> %s\n", failures == 0 ? "ok" : "FAILED");
+        std::printf("%s -> %s\n", hdr ? "cursor HDR    " : "cursor        ", failures == 0 ? "ok" : "FAILED");
+        return failures;
+    }
+
+    // On-screen display 4x2 at texel (30,40): premultiplied BGRA, half transparent (alpha 128), unpremultiplied color
+    // red 1.0, green 0.5, blue 0. Blended over the source as bg * (1 - a) + c; in HDR linearized and scaled to SDR white.
+    int OsdTest(Gpu& gpu, bool hdr)
+    {
+        const float white = hdr ? 2.5f : 1.0f;
+        const float a = 128 / 255.0f;
+        uint8_t texels[4 * 2 * 4];
+        for (int i = 0; i < 8; ++i)
+        {
+            texels[i * 4 + 0] = 0;    // B
+            texels[i * 4 + 1] = 64;   // G (0.5 * alpha)
+            texels[i * 4 + 2] = 128;  // R (1.0 * alpha)
+            texels[i * 4 + 3] = 128;  // A
+        }
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = 4;
+        desc.Height = 2;
+        desc.MipLevels = desc.ArraySize = 1;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_IMMUTABLE;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        const D3D11_SUBRESOURCE_DATA data{ texels, 16, 0 };
+        ComPtr<ID3D11Texture2D> tex;
+        ComPtr<ID3D11ShaderResourceView> view;
+        if (FAILED(gpu.device->CreateTexture2D(&desc, &data, &tex)) || FAILED(gpu.device->CreateShaderResourceView(tex.Get(), nullptr, &view)))
+            return 1;
+
+        WarpConstants c = MakeWarpConstants(WarpParams{}, kWidth, kHeight);
+        c.osdEnabled = 1.0f;
+        c.osdMinX = 30.0f;
+        c.osdMinY = 40.0f;
+        c.osdMaxX = 34.0f;
+        c.osdMaxY = 42.0f;
+        c.hdr = hdr ? 1.0f : 0.0f;
+        c.sdrWhite = white;
+        gpu.pass.Draw(gpu.context.Get(), gpu.rtv.Get(), kWidth, kHeight, gpu.source.Get(), nullptr, nullptr, c, view.Get());
+        gpu.context->CopyResource(gpu.staging.Get(), gpu.target.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(gpu.context->Map(gpu.staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+            return 1;
+        auto pixel = [&](unsigned x, unsigned y) {
+            return reinterpret_cast<const float*>(static_cast<const char*>(mapped.pData) + y * mapped.RowPitch) + x * 4;
+        };
+        auto osd = [&](float unpremultiplied) { return (hdr ? SrgbToLinear(unpremultiplied) * white : unpremultiplied) * a; };
+        int failures = 0;
+        const float* inside = pixel(32, 41);
+        const float bgX = 32.5f / kWidth, bgY = 41.5f / kHeight;
+        if (std::abs(inside[0] - (bgX * (1 - a) + osd(1.0f))) > 0.01f || std::abs(inside[1] - (bgY * (1 - a) + osd(0.5f))) > 0.01f ||
+            std::abs(inside[2] - (1.0f - a)) > 0.01f)
+            ++failures;
+        const float* outside = pixel(34, 41);
+        if (std::abs(outside[0] - 34.5f / kWidth) > 1e-4f || std::abs(outside[1] - bgY) > 1e-4f || std::abs(outside[2] - 1.0f) > 1e-4f)
+            ++failures;
+        gpu.context->Unmap(gpu.staging.Get(), 0);
+        std::printf("%s -> %s\n", hdr ? "OSD HDR       " : "OSD           ", failures == 0 ? "ok" : "FAILED");
         return failures;
     }
 }
@@ -280,7 +412,25 @@ int main()
         failures += ok ? 0 : 1;
     }
 
-    failures += CursorTest(gpu);
+    // HDR: the test pattern is drawn at SDR white
+    {
+        WarpConstants c = MakeWarpConstants(identity, kWidth, kHeight);
+        c.testPattern = 1.0f;
+        c.hdr = 1.0f;
+        c.sdrWhite = 2.5f;
+        const auto image = Render(gpu, c);
+        const float* edge = &image[((kHeight / 2) * kWidth + 2) * 4];
+        const bool ok = std::abs(edge[0] - 2.5f) < 0.01f && std::abs(edge[1]) < 0.01f && std::abs(edge[2]) < 0.01f;
+        std::printf("pattern HDR    -> %s\n", ok ? "ok" : "FAILED");
+        failures += ok ? 0 : 1;
+    }
+
+    failures += AntiAliasingTest(gpu, 4.0 / 3.0);
+    failures += AntiAliasingTest(gpu, 1.8);
+    failures += CursorTest(gpu, false);
+    failures += CursorTest(gpu, true);
+    failures += OsdTest(gpu, false);
+    failures += OsdTest(gpu, true);
 
     // solid color mode used by the self test
     WarpConstants solid = MakeWarpConstants(identity, kWidth, kHeight);

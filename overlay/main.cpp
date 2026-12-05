@@ -28,7 +28,7 @@ namespace
             L"  --display <d>         number from --list or GDI name, e.g. \\\\.\\DISPLAY2\n"
             L"  --canvas <c>          warp reference: auto (output signal including black bars), desktop\n"
             L"                        or a fixed canvas, e.g. 3840x2160 (desktop centered)\n"
-            L"  --calibrate           start with the calibration console\n"
+            L"  --calibrate           start with the calibration\n"
             L"  --<parameter> <value> override a parameter at startup, e.g. --distortionFactorX 0.05\n"
             L"  --log <file>          write messages to a file\n"
             L"  --selftest            function test (click-through, mouse pointer, capture exclusion)\n"

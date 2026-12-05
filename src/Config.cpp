@@ -42,6 +42,27 @@ namespace
         return value;
     }
 
+    bool ParseSwitch(const std::wstring& text, bool& value)
+    {
+        for (const wchar_t* on : { L"on", L"1", L"true", L"yes" })
+        {
+            if (_wcsicmp(text.c_str(), on) == 0)
+            {
+                value = true;
+                return true;
+            }
+        }
+        for (const wchar_t* off : { L"off", L"0", L"false", L"no" })
+        {
+            if (_wcsicmp(text.c_str(), off) == 0)
+            {
+                value = false;
+                return true;
+            }
+        }
+        return false;
+    }
+
     std::wstring FormatNumber(double value)
     {
         wchar_t text[64];
@@ -149,6 +170,27 @@ bool LoadConfig(const std::wstring& path, Config& config, std::wstring& error)
     const std::wstring processes = ReadString(fullPath, kSettingsSection, L"anamorphicOffProcesses", &present);
     if (present)
         s.anamorphicOffProcesses = ParseProcessList(processes);  // empty = never switch off
+
+    if (auto v = ReadString(fullPath, kSettingsSection, L"hdr"); !v.empty())
+    {
+        if (_wcsicmp(v.c_str(), L"auto") == 0)
+            s.hdr = true;
+        else if (_wcsicmp(v.c_str(), L"off") == 0)
+            s.hdr = false;
+        else
+        {
+            error = L"Invalid value for hdr: " + v + L" (auto or off)";
+            return false;
+        }
+    }
+    if (auto v = ReadString(fullPath, kSettingsSection, L"antiAliasing"); !v.empty())
+    {
+        if (!ParseSwitch(v, s.antiAliasing))
+        {
+            error = L"Invalid value for antiAliasing: " + v + L" (on or off)";
+            return false;
+        }
+    }
     return true;
 }
 

@@ -11,9 +11,6 @@ namespace
 	HANDLE g_out = nullptr;
 	bool g_outIsConsole = false;
 	HANDLE g_file = INVALID_HANDLE_VALUE;
-	bool g_suspended = false;  // console output is buffered while the calibration owns the console
-	std::vector<std::wstring> g_pending;
-	constexpr size_t kMaxPending = 500;
 
 	bool Valid(HANDLE h)
 	{
@@ -33,12 +30,6 @@ namespace
 
 	void WriteOut(const std::wstring& text)
 	{
-		if (g_suspended)
-		{
-			if (g_pending.size() < kMaxPending)
-				g_pending.push_back(text);
-			return;
-		}
 		if (!Valid(g_out))
 			return;
 		if (g_outIsConsole)
@@ -61,7 +52,7 @@ void LogInit(const std::wstring& logFile, bool attachConsole)
 	DWORD mode = 0;
 	g_outIsConsole = Valid(g_out) && GetConsoleMode(g_out, &mode);
 	if (g_outIsConsole && !attachConsole)
-		g_out = nullptr;  // never write into a console we did not ask for (e.g. the calibration console)
+		g_out = nullptr;  // never write into a console we did not ask for
 
 	if (!logFile.empty())
 		g_file = CreateFileW(logFile.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -86,29 +77,6 @@ void Log(const std::wstring& text)
 	WriteOut(line);
 	WriteUtf8(g_file, line);
 	OutputDebugStringW(line.c_str());
-}
-
-void LogSuspendConsole()
-{
-	std::lock_guard lock(g_mutex);
-	// Only console output is affected; a redirected stdout (file, pipe) stays valid without a console.
-	if (g_suspended || !g_outIsConsole || !Valid(g_out))
-		return;
-	g_suspended = true;
-	g_out = nullptr;  // becomes invalid with FreeConsole
-}
-
-void LogResumeConsole()
-{
-	std::lock_guard lock(g_mutex);
-	if (!g_suspended)
-		return;
-	g_suspended = false;
-	if (AttachConsole(ATTACH_PARENT_PROCESS))
-		g_out = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-	for (const auto& text : g_pending)
-		WriteOut(text);
-	g_pending.clear();
 }
 
 std::wstring HrText(long hr)

@@ -12,6 +12,8 @@ struct Settings
     // While one of these programs runs, anamorphicFactor is ignored (the player scales for the lens itself).
     // Executable names, case-insensitive; ".exe" is optional in the INI.
     std::vector<std::wstring> anamorphicOffProcesses = { L"mpc-hc64.exe", L"mpc-hc.exe", L"mpc-be64.exe", L"mpc-be.exe" };
+    bool hdr = true;           // hdr=auto: HDR desktops are captured and shown in HDR (scRGB); off = tone mapped 8 bit
+    bool antiAliasing = true;  // widen the filter where the warp shrinks the image
 };
 
 struct Config
