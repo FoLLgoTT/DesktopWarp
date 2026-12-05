@@ -74,6 +74,16 @@ namespace
     }
 }
 
+const std::vector<FilterInfo>& GetFilterTable()
+{
+    static const std::vector<FilterInfo> table = {
+        { L"sharp", L"sharp", 0.0, 1.0 },                   // cubic convolution a = -1
+        { L"catmullrom", L"Catmull-Rom", 0.0, 0.5 },
+        { L"mitchell", L"Mitchell", 1.0 / 3.0, 1.0 / 3.0 },
+    };
+    return table;
+}
+
 std::wstring DefaultConfigPath()
 {
     wchar_t exe[MAX_PATH] = {};
@@ -234,6 +244,26 @@ bool LoadConfig(const std::wstring& path, Config& config, std::wstring& error)
             return false;
         }
     }
+    if (auto v = ReadString(fullPath, kSettingsSection, L"linearLight"); !v.empty())
+    {
+        if (!ParseSwitch(v, s.linearLight))
+        {
+            error = L"Invalid value for linearLight: " + v + L" (on or off)";
+            return false;
+        }
+    }
+    if (auto v = ReadString(fullPath, kSettingsSection, L"filter"); !v.empty())
+    {
+        const auto& filters = GetFilterTable();
+        const auto it = std::find_if(filters.begin(), filters.end(), [&](const FilterInfo& f) { return _wcsicmp(v.c_str(), f.name) == 0; });
+        if (it != filters.end())
+            s.filter = static_cast<int>(it - filters.begin());
+        else
+        {
+            error = L"Invalid value for filter: " + v + L" (sharp, catmullrom or mitchell)";
+            return false;
+        }
+    }
     if (auto v = ReadString(fullPath, kSettingsSection, L"calibrationKeys"); !v.empty())
     {
         if (_wcsicmp(v.c_str(), L"all") == 0)
@@ -275,6 +305,20 @@ bool SaveParams(const std::wstring& path, const WarpParams& params, std::wstring
     const bool writeSize = !grid.empty() || params.gridSize != WarpParams{}.gridSize;
     if ((!WritePrivateProfileStringW(kGeometrySection, kGridSizeKey, writeSize ? gridSize.c_str() : nullptr, fullPath.c_str()) && writeSize) ||
         (!WritePrivateProfileStringW(kGeometrySection, kGridKey, grid.empty() ? nullptr : grid.c_str(), fullPath.c_str()) && !grid.empty()))
+    {
+        error = L"Could not write: " + fullPath;
+        return false;
+    }
+    return true;
+}
+
+bool SaveImageSettings(const std::wstring& path, bool linearLight, int filter, std::wstring& error)
+{
+    const std::wstring fullPath = std::filesystem::absolute(path).wstring();
+    const auto& filters = GetFilterTable();
+    const wchar_t* name = filters[static_cast<size_t>(std::clamp(filter, 0, static_cast<int>(filters.size()) - 1))].name;
+    if (!WritePrivateProfileStringW(kSettingsSection, L"linearLight", linearLight ? L"on" : L"off", fullPath.c_str()) ||
+        !WritePrivateProfileStringW(kSettingsSection, L"filter", name, fullPath.c_str()))
     {
         error = L"Could not write: " + fullPath;
         return false;

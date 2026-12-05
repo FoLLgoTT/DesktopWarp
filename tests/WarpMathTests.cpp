@@ -202,6 +202,31 @@ namespace
         CHECK(keys(L"own", blocksAll) && !blocksAll);
         CHECK(keys(L"all", blocksAll) && blocksAll);
         CHECK(!keys(L"some", blocksAll));
+
+        auto settings = [&](const wchar_t* key, const wchar_t* value, Settings& s) {
+            DeleteFileW(path.c_str());
+            WritePrivateProfileStringW(L"Settings", key, value, path.c_str());
+            Config config;
+            std::wstring error;
+            const bool ok = LoadConfig(path, config, error);
+            s = config.settings;
+            return ok;
+        };
+        Settings s;
+        CHECK(settings(L"filter", L"catmullrom", s) && s.filter == 1 && GetFilterTable()[1].c == 0.5);
+        CHECK(settings(L"filter", L"Mitchell", s) && s.filter == 2 && std::abs(GetFilterTable()[2].b - 1.0 / 3.0) < 1e-12);
+        CHECK(settings(L"filter", L"sharp", s) && s.filter == 0 && GetFilterTable()[0].b == 0.0 && GetFilterTable()[0].c == 1.0);
+        CHECK(!settings(L"filter", L"original", s));
+        CHECK(settings(L"linearLight", L"off", s) && !s.linearLight);
+        CHECK(!settings(L"linearLight", L"maybe", s));
+        CHECK(Settings{}.linearLight && Settings{}.filter == 0);
+
+        // saved from the calibration and read back
+        DeleteFileW(path.c_str());
+        std::wstring error;
+        CHECK(SaveImageSettings(path, false, 2, error));
+        Config saved;
+        CHECK(LoadConfig(path, saved, error) && !saved.settings.linearLight && saved.settings.filter == 2);
         DeleteFileW(path.c_str());
     }
 

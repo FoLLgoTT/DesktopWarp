@@ -69,6 +69,10 @@ public:
     bool HdrDesktop() const { return m_hdrDesktop; }  // the display is in HDR mode (also when captured in 8 bit)
     void SetSdrWhite(double sdrWhite) { m_sdrWhite = static_cast<float>(sdrWhite); }
     void SetAntiAliasing(bool enabled) { m_antiAliasing = enabled; }
+    // SDR: filter in linear light (the desktop texture is read through an _SRGB view).
+    void SetLinearLight(bool enabled) { m_linearLight = enabled; }
+    // Cubic filter, Mitchell-Netravali B and C (0, 1 = sharp).
+    void SetFilter(float b, float c) { m_filterB = b; m_filterC = c; }
 
     // On-screen display (calibration), drawn into the desktop image before the warp. Empty = hidden.
     // position: 0 = center, 1 = top, 2 = bottom.
@@ -94,6 +98,7 @@ private:
     bool CreateWindowAndSwapChain(std::wstring& error);
     Status Capture(unsigned waitMs, bool& changed, std::wstring& error);
     Status CopyFrame(IDXGIResource* resource, std::wstring& error);
+    bool UpdateDesktopView(std::wstring& error);  // creates the (sRGB or plain) view of the desktop texture
     bool UpdateCursor();
     const CursorImage* GetCursorImage(HCURSOR cursor);
     Status RenderAndPresent(const WarpConstants& constants, std::wstring& error);
@@ -107,6 +112,11 @@ private:
     bool m_hdrDesktop = false;
     float m_sdrWhite = 1.0f;
     bool m_antiAliasing = true;
+    bool m_linearLight = true;
+    float m_filterB = 0.0f;
+    float m_filterC = 1.0f;
+    DXGI_FORMAT m_desktopFormat = DXGI_FORMAT_UNKNOWN;  // captured format (the texture itself is typeless in SDR)
+    bool m_desktopViewLinear = false;                  // m_desktopView is _SRGB
 
     Microsoft::WRL::ComPtr<ID3D11Device> m_device;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> m_context;

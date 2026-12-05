@@ -173,7 +173,7 @@ void ResizeGrid(WarpParams& p, int gridSize)
 
 Vec2 MapOutputToSource(const WarpParams& p, Vec2 uv)
 {
-    // free-form grid correction (DesktopWarp addition)
+    // free-form grid correction
     if (HasGrid(p))
     {
         const Vec2 offset = GridOffset(p, uv);

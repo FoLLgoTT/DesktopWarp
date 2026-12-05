@@ -97,13 +97,14 @@ namespace
     }
 
     // Returns the number of mismatching pixels.
-    int Compare(Gpu& gpu, const char* name, const WarpParams& params, const Canvas* canvas = nullptr)
+    int Compare(Gpu& gpu, const char* name, const WarpParams& params, const Canvas* canvas = nullptr, float filterB = 0.0f, float filterC = 1.0f)
     {
         const Canvas full{ kWidth, kHeight, { 0, 0, kWidth, kHeight } };
         if (!canvas)
             canvas = &full;
         WarpConstants constants = MakeWarpConstants(params, kWidth, kHeight);
         SetCanvas(constants, *canvas);
+        SetFilter(constants, filterB, filterC);
         const auto image = Render(gpu, constants);
         int mismatches = 0;
         int checkedInside = 0;
@@ -145,6 +146,10 @@ namespace
     float SrgbToLinear(float c)
     {
         return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+    }
+    float LinearToSrgb(float c)
+    {
+        return c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f;
     }
 
     // Anti-aliasing: one-pixel vertical stripes (0, 1, 0, 1, ...) squeezed by the anamorphic factor. Without the
@@ -209,7 +214,8 @@ namespace
 
     // Cursor 4x4 at texel (10,20): left half opaque color c (k = 0), right half inverts the background (k = -1, c = 1).
     // HDR: the cursor colors are linearized and scaled to SDR white, the inversion works relative to SDR white.
-    int CursorTest(Gpu& gpu, bool hdr)
+    // linear (SDR linear light): as HDR with SDR white 1, the output is encoded to sRGB at the end.
+    int CursorTest(Gpu& gpu, bool hdr, bool linear = false)
     {
         const float white = hdr ? 2.5f : 1.0f;
         auto expected = [&](float srgb) { return hdr ? SrgbToLinear(srgb) * white : srgb; };
@@ -256,6 +262,7 @@ namespace
         c.cursorInvTexX = c.cursorInvTexY = 0.25f;
         c.hdr = hdr ? 1.0f : 0.0f;
         c.sdrWhite = white;
+        c.linearLight = linear ? 1.0f : 0.0f;
         gpu.pass.Draw(gpu.context.Get(), gpu.rtv.Get(), kWidth, kHeight, gpu.source.Get(), colorView.Get(), factorView.Get(), c);
         gpu.context->CopyResource(gpu.staging.Get(), gpu.target.Get());
         D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -272,20 +279,21 @@ namespace
         const float* inverted = pixel(12, 22);
         const float bgX = 12.5f / kWidth, bgY = 22.5f / kHeight;
         // background blue = 1.0: inverted to 0 in SDR, to white - 1 in HDR
-        if (std::abs(inverted[0] - (white - bgX)) > 0.01f || std::abs(inverted[1] - (white - bgY)) > 0.01f ||
+        auto bg = [&](float v) { return linear ? LinearToSrgb(v) : v; };  // output value of the background
+        if (std::abs(inverted[0] - bg(white - bgX)) > 0.01f || std::abs(inverted[1] - bg(white - bgY)) > 0.01f ||
             std::abs(inverted[2] - (white - 1.0f)) > 0.01f)
             ++failures;
         const float* outside = pixel(14, 22);
-        if (std::abs(outside[0] - 14.5f / kWidth) > 1e-4f || std::abs(outside[1] - bgY) > 1e-4f)
+        if (std::abs(outside[0] - bg(14.5f / kWidth)) > 1e-3f || std::abs(outside[1] - bg(bgY)) > 1e-3f)
             ++failures;
         gpu.context->Unmap(gpu.staging.Get(), 0);
-        std::printf("%s -> %s\n", hdr ? "cursor HDR    " : "cursor        ", failures == 0 ? "ok" : "FAILED");
+        std::printf("%s -> %s\n", hdr ? "cursor HDR    " : linear ? "cursor linear " : "cursor        ", failures == 0 ? "ok" : "FAILED");
         return failures;
     }
 
     // On-screen display 4x2 at texel (30,40): premultiplied BGRA, half transparent (alpha 128), unpremultiplied color
     // red 1.0, green 0.5, blue 0. Blended over the source as bg * (1 - a) + c; in HDR linearized and scaled to SDR white.
-    int OsdTest(Gpu& gpu, bool hdr)
+    int OsdTest(Gpu& gpu, bool hdr, bool linear = false)
     {
         const float white = hdr ? 2.5f : 1.0f;
         const float a = 128 / 255.0f;
@@ -319,6 +327,7 @@ namespace
         c.osdMaxY = 42.0f;
         c.hdr = hdr ? 1.0f : 0.0f;
         c.sdrWhite = white;
+        c.linearLight = linear ? 1.0f : 0.0f;
         gpu.pass.Draw(gpu.context.Get(), gpu.rtv.Get(), kWidth, kHeight, gpu.source.Get(), nullptr, nullptr, c, view.Get());
         gpu.context->CopyResource(gpu.staging.Get(), gpu.target.Get());
         D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -330,21 +339,21 @@ namespace
         auto osd = [&](float unpremultiplied) { return (hdr ? SrgbToLinear(unpremultiplied) * white : unpremultiplied) * a; };
         int failures = 0;
         const float* inside = pixel(32, 41);
+        // linear light: blended in linear light (panel linearized as in HDR), encoded to sRGB at the end
+        auto bg = [&](float v) { return linear ? LinearToSrgb(v) : v; };
+        auto blend = [&](float background, float unpremultiplied) {
+            return linear ? LinearToSrgb(background * (1 - a) + SrgbToLinear(unpremultiplied) * a) : background * (1 - a) + osd(unpremultiplied);
+        };
         const float bgX = 32.5f / kWidth, bgY = 41.5f / kHeight;
-        if (std::abs(inside[0] - (bgX * (1 - a) + osd(1.0f))) > 0.01f || std::abs(inside[1] - (bgY * (1 - a) + osd(0.5f))) > 0.01f ||
-            std::abs(inside[2] - (1.0f - a)) > 0.01f)
+        if (std::abs(inside[0] - blend(bgX, 1.0f)) > 0.01f || std::abs(inside[1] - blend(bgY, 0.5f)) > 0.01f ||
+            std::abs(inside[2] - bg(1.0f - a)) > 0.01f)
             ++failures;
         const float* outside = pixel(34, 41);
-        if (std::abs(outside[0] - 34.5f / kWidth) > 1e-4f || std::abs(outside[1] - bgY) > 1e-4f || std::abs(outside[2] - 1.0f) > 1e-4f)
+        if (std::abs(outside[0] - bg(34.5f / kWidth)) > 1e-3f || std::abs(outside[1] - bg(bgY)) > 1e-3f || std::abs(outside[2] - 1.0f) > 1e-3f)
             ++failures;
         gpu.context->Unmap(gpu.staging.Get(), 0);
-        std::printf("%s -> %s\n", hdr ? "OSD HDR       " : "OSD           ", failures == 0 ? "ok" : "FAILED");
+        std::printf("%s -> %s\n", hdr ? "OSD HDR       " : linear ? "OSD linear    " : "OSD           ", failures == 0 ? "ok" : "FAILED");
         return failures;
-    }
-
-    float LinearToSrgb(float c)
-    {
-        return c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f;
     }
 
     // Uniformity patterns (white, 50 % gray), the convergence grid and the edge brightness compensation, which dims
@@ -417,6 +426,199 @@ namespace
             ++failures;
         std::printf("crosshair/markers -> %s\n", failures == 0 ? "ok" : "FAILED");
         return failures;
+    }
+
+    // 8-bit source (BGRA, read through an _SRGB view when srgbView) and 8-bit output as the overlay uses them.
+    ComPtr<ID3D11ShaderResourceView> MakeSource8(Gpu& gpu, const std::vector<uint8_t>& bgra, bool srgbView)
+    {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = kWidth;
+        desc.Height = kHeight;
+        desc.MipLevels = desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_TYPELESS;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_IMMUTABLE;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const D3D11_SUBRESOURCE_DATA init{ bgra.data(), kWidth * 4, 0 };
+        D3D11_SHADER_RESOURCE_VIEW_DESC vd{};
+        vd.Format = srgbView ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_B8G8R8A8_UNORM;
+        vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        vd.Texture2D.MipLevels = 1;
+        ComPtr<ID3D11Texture2D> tex;
+        ComPtr<ID3D11ShaderResourceView> view;
+        if (FAILED(gpu.device->CreateTexture2D(&desc, &init, &tex)) || FAILED(gpu.device->CreateShaderResourceView(tex.Get(), &vd, &view)))
+            return nullptr;
+        return view;
+    }
+
+    std::vector<uint8_t> Render8(Gpu& gpu, ID3D11ShaderResourceView* source, const WarpConstants& constants)
+    {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = kWidth;
+        desc.Height = kHeight;
+        desc.MipLevels = desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+        ComPtr<ID3D11Texture2D> target, staging;
+        ComPtr<ID3D11RenderTargetView> rtv;
+        std::vector<uint8_t> result(kWidth * kHeight * 4);
+        if (FAILED(gpu.device->CreateTexture2D(&desc, nullptr, &target)) || FAILED(gpu.device->CreateRenderTargetView(target.Get(), nullptr, &rtv)))
+            return result;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(gpu.device->CreateTexture2D(&desc, nullptr, &staging)))
+            return result;
+        gpu.pass.Draw(gpu.context.Get(), rtv.Get(), kWidth, kHeight, source, nullptr, nullptr, constants);
+        gpu.context->CopyResource(staging.Get(), target.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(gpu.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+        {
+            for (unsigned y = 0; y < kHeight; ++y)
+                std::memcpy(&result[y * kWidth * 4], static_cast<const char*>(mapped.pData) + y * mapped.RowPitch, kWidth * 4);
+            gpu.context->Unmap(staging.Get(), 0);
+        }
+        return result;
+    }
+
+    // The whole image moved by half a pixel (all grid points by the same offset): every output pixel lies between two
+    // source pixels.
+    WarpParams HalfPixelShift()
+    {
+        WarpParams p;
+        for (int i = 0; i < p.gridSize * p.gridSize; ++i)
+            p.grid[i * 2] = 0.5 / kWidth;
+        return p;
+    }
+
+    // SDR linear light: (1) without a warp the 8-bit image comes out unchanged (sRGB view -> linear -> sRGB, no
+    // drift). (2) A one-pixel white line shifted by half a pixel keeps its light in linear light (sum about 1, plus
+    // the overshoot of the filter); on the sRGB values it loses almost half of it.
+    int LinearLightTest(Gpu& gpu)
+    {
+        int failures = 0;
+        std::vector<uint8_t> pattern(kWidth * kHeight * 4);
+        for (unsigned i = 0; i < kWidth * kHeight; ++i)
+        {
+            pattern[i * 4 + 0] = static_cast<uint8_t>(i * 7);
+            pattern[i * 4 + 1] = static_cast<uint8_t>(i * 13 + 5);
+            pattern[i * 4 + 2] = static_cast<uint8_t>(i / kWidth * 3 + i % kWidth);
+            pattern[i * 4 + 3] = 255;
+        }
+        WarpConstants c = MakeWarpConstants(WarpParams{}, kWidth, kHeight);
+        c.linearLight = 1.0f;
+        const auto roundTrip = Render8(gpu, MakeSource8(gpu, pattern, true).Get(), c);
+        int changed = 0;
+        for (size_t i = 0; i < pattern.size(); i += 4)
+            changed += (roundTrip[i] != pattern[i] || roundTrip[i + 1] != pattern[i + 1] || roundTrip[i + 2] != pattern[i + 2]) ? 1 : 0;
+        if (changed > 0)
+            ++failures;
+
+        std::vector<uint8_t> line(kWidth * kHeight * 4, 0);
+        for (unsigned y = 0; y < kHeight; ++y)
+        {
+            for (unsigned x = 0; x < kWidth; ++x)
+                line[(y * kWidth + x) * 4 + 3] = 255;
+            std::memset(&line[(y * kWidth + 80) * 4], 255, 4);
+        }
+        auto light = [&](bool linear) {
+            WarpConstants k = MakeWarpConstants(HalfPixelShift(), kWidth, kHeight);
+            SetFilter(k, 0.0, 0.5);  // Catmull-Rom
+            k.linearLight = linear ? 1.0f : 0.0f;
+            const auto image = Render8(gpu, MakeSource8(gpu, line, linear).Get(), k);
+            float sum = 0.0f;
+            for (unsigned x = 70; x < 90; ++x)
+                sum += SrgbToLinear(image[((kHeight / 2) * kWidth + x) * 4 + 1] / 255.0f);
+            return sum;
+        };
+        const float linearSum = light(true), srgbSum = light(false);
+        if (linearSum < 0.9f || linearSum > 1.3f || srgbSum > 0.75f)
+            ++failures;
+        std::printf("linear light   round trip changed %d px, line light linear %.2f, sRGB %.2f  -> %s\n", changed, linearSum, srgbSum,
+                    failures == 0 ? "ok" : "FAILED");
+        return failures;
+    }
+
+    // HDR: the overshoot of the filter next to a hard edge must not produce negative scRGB values.
+    int HdrClampTest(Gpu& gpu)
+    {
+        std::vector<float> texels(kWidth * kHeight * 4, 0.0f);
+        for (unsigned i = 0; i < kWidth * kHeight; ++i)
+        {
+            const float v = (i % kWidth) >= 80 ? 4.0f : 0.0f;
+            texels[i * 4 + 0] = texels[i * 4 + 1] = texels[i * 4 + 2] = v;
+            texels[i * 4 + 3] = 1.0f;
+        }
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = kWidth;
+        desc.Height = kHeight;
+        desc.MipLevels = desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_IMMUTABLE;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const D3D11_SUBRESOURCE_DATA init{ texels.data(), kWidth * 16, 0 };
+        ComPtr<ID3D11Texture2D> tex;
+        ComPtr<ID3D11ShaderResourceView> view;
+        if (FAILED(gpu.device->CreateTexture2D(&desc, &init, &tex)) || FAILED(gpu.device->CreateShaderResourceView(tex.Get(), nullptr, &view)))
+            return 1;
+        WarpConstants c = MakeWarpConstants(HalfPixelShift(), kWidth, kHeight);
+        c.hdr = 1.0f;
+        c.sdrWhite = 2.5f;
+        gpu.pass.Draw(gpu.context.Get(), gpu.rtv.Get(), kWidth, kHeight, view.Get(), nullptr, nullptr, c);
+        gpu.context->CopyResource(gpu.staging.Get(), gpu.target.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(gpu.context->Map(gpu.staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+            return 1;
+        const float* row = reinterpret_cast<const float*>(static_cast<const char*>(mapped.pData) + (kHeight / 2) * mapped.RowPitch);
+        float lowest = 0.0f, highest = 0.0f;
+        for (unsigned x = 70; x < 90; ++x)
+        {
+            lowest = std::min({ lowest, row[x * 4], row[x * 4 + 1], row[x * 4 + 2] });
+            highest = std::max(highest, row[x * 4]);
+        }
+        gpu.context->Unmap(gpu.staging.Get(), 0);
+        const bool ok = lowest >= 0.0f && highest > 4.0f;  // the overshoot above the bright side stays
+        std::printf("HDR clamp      lowest %.3f, highest %.3f  -> %s\n", lowest, highest, ok ? "ok" : "FAILED");
+        return ok ? 0 : 1;
+    }
+
+    // Dithering of the 8-bit output with the brightness compensation: a flat dark gray scaled by an almost constant
+    // gain falls between two steps in the center. Without dithering the center shows one value, with it both
+    // neighbouring values mix. Black stays exactly black.
+    int DitherTest(Gpu& gpu)
+    {
+        auto centerValues = [&](uint8_t gray, bool dither, int& lowest, int& highest) {
+            std::vector<uint8_t> flat(kWidth * kHeight * 4, gray);
+            for (size_t i = 3; i < flat.size(); i += 4)
+                flat[i] = 255;
+            WarpParams p;
+            p.edgeBrightnessX = 0.3;
+            WarpConstants c = MakeWarpConstants(p, kWidth, kHeight);
+            c.dither = dither ? 1.0f : 0.0f;
+            const auto image = Render8(gpu, MakeSource8(gpu, flat, false).Get(), c);
+            lowest = 255;
+            highest = 0;
+            for (unsigned y = kHeight / 2 - 8; y < kHeight / 2 + 8; ++y)
+            {
+                for (unsigned x = kWidth / 2 - 8; x < kWidth / 2 + 8; ++x)
+                {
+                    const int v = image[(y * kWidth + x) * 4 + 1];
+                    lowest = std::min(lowest, v);
+                    highest = std::max(highest, v);
+                }
+            }
+        };
+        int plainLow, plainHigh, ditherLow, ditherHigh, blackLow, blackHigh;
+        centerValues(64, false, plainLow, plainHigh);
+        centerValues(64, true, ditherLow, ditherHigh);
+        centerValues(0, true, blackLow, blackHigh);
+        const bool ok = plainLow == plainHigh && ditherHigh == ditherLow + 1 && blackHigh == 0;
+        std::printf("dither         plain %d..%d, dithered %d..%d, black %d..%d  -> %s\n", plainLow, plainHigh, ditherLow, ditherHigh,
+                    blackLow, blackHigh, ok ? "ok" : "FAILED");
+        return ok ? 0 : 1;
     }
 }
 
@@ -495,6 +697,11 @@ int main()
     failures += Compare(gpu, "grid 3x3", grid3);
     failures += Compare(gpu, "grid 9x9", grid9);
 
+    // the other cubic filters (filter=catmullrom, mitchell), also with the widened anti-aliasing filter
+    failures += Compare(gpu, "catmull-rom", combined, nullptr, 0.0f, 0.5f);
+    failures += Compare(gpu, "mitchell", combined, nullptr, 1.0f / 3.0f, 1.0f / 3.0f);
+    failures += Compare(gpu, "mitchell-anam", anamorphic, nullptr, 1.0f / 3.0f, 1.0f / 3.0f);
+
     // the test pattern is not squeezed: its red frame stays at the edge of the canvas
     {
         WarpParams lens;
@@ -530,6 +737,11 @@ int main()
     failures += PatternAndBrightnessTest(gpu, false);
     failures += PatternAndBrightnessTest(gpu, true);
     failures += CrosshairAndMarkerTest(gpu);
+    failures += CursorTest(gpu, false, true);
+    failures += OsdTest(gpu, false, true);
+    failures += LinearLightTest(gpu);
+    failures += HdrClampTest(gpu);
+    failures += DitherTest(gpu);
 
     // solid color mode used by the self test
     WarpConstants solid = MakeWarpConstants(identity, kWidth, kHeight);

@@ -317,9 +317,15 @@ namespace
             std::lock_guard lock(m_state.mutex);
             // An INI changed on disk must not throw away values that are being calibrated and not saved yet
             // (saving from the calibration writes the same values, so that case reloads normally).
-            keptCalibration = fileChanged && m_calibration && !SameParams(config.params, m_state.params);
+            keptCalibration = fileChanged && m_calibration &&
+                              (!SameParams(config.params, m_state.params) || config.settings.linearLight != m_state.linearLight ||
+                               config.settings.filter != m_state.filter);
             if (!keptCalibration)
+            {
                 m_state.params = config.params;
+                m_state.linearLight = config.settings.linearLight;
+                m_state.filter = config.settings.filter;
+            }
             ++m_state.version;
         }
         if (!initial)
@@ -828,6 +834,8 @@ namespace
             OverlayView view;
             std::vector<OsdLine> osd;
             int osdPosition;
+            bool linearLight;
+            int filter;
             {
                 std::lock_guard lock(m_state.mutex);
                 params = m_state.params;
@@ -838,6 +846,8 @@ namespace
                 view.gridSelected = m_state.gridSelected;
                 osd = m_state.osd;
                 osdPosition = m_state.osdPosition;
+                linearLight = m_state.linearLight;
+                filter = m_state.filter;
             }
             if (enabled != m_shownEnabled)
             {
@@ -885,6 +895,9 @@ namespace
 
             std::wstring error;
             m_overlay->SetAntiAliasing(m_antiAliasing);
+            m_overlay->SetLinearLight(linearLight);
+            const FilterInfo& filterInfo = GetFilterTable()[static_cast<size_t>(std::clamp(filter, 0, static_cast<int>(GetFilterTable().size()) - 1))];
+            m_overlay->SetFilter(static_cast<float>(filterInfo.b), static_cast<float>(filterInfo.c));
             m_overlay->SetOsd(osd, osdPosition);
             if (m_calibration)
             {

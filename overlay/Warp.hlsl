@@ -1,7 +1,5 @@
 // Warp shader, compiled at build time with fxc (see CMakeLists.txt) and embedded by WarpShader.cpp.
-// Pixel shader body is a port of https://github.com/FoLLgoTT/Warping/blob/main/warping.hlsl with zoom = 1
-// (warp is done at native resolution) and parameters from a constant buffer. The geometry is 1:1, the bicubic
-// filter produces the same result with fewer texture reads.
+// The warp is done at the native resolution of the display; the parameters come from a constant buffer.
 
 #pragma warning(disable : 3571)  // pow(f, e) with possibly negative f: see the curved screen formula in PSMain
 
@@ -27,11 +25,11 @@ cbuffer WarpConstants : register(b0)
     float4 canvasRect;     // desktop area in normalized canvas coordinates (origin, size)
     float2 canvasSize;     // canvas in pixels
     float anamorphicFactor; // horizontal stretch of the anamorphic lens, 1 = none
-    float padding0;
+    float dither;           // SDR: 1 = dither the 8-bit output where the brightness compensation creates fine steps
     float hdr;              // 1 = desktop and output are linear scRGB (FP16), 0 = 8-bit sRGB
     float sdrWhite;         // scRGB value of SDR white (1 = 80 nits), 1 in SDR
     float antiAliasing;     // 1 = widen the filter where the warp shrinks the image
-    float padding1;
+    float linearLight;      // SDR: 1 = the desktop view is _SRGB (reads linear values), filter in linear light
     float4 osdRect;         // on-screen display area in source texels (min, max)
     float osdEnabled;
     float edgeBrightnessX;  // brighten the edges relative to the center, 0 = off
@@ -43,6 +41,9 @@ cbuffer WarpConstants : register(b0)
     float gridSelected;     // highlighted grid point, -1 = none
     float gridSizeF;        // grid points per row and column (3..9)
     float2 padding2;
+    // cubic filter weights as polynomials in the distance d (d^3, d^2, d, 1), see SetFilter in WarpShader.cpp
+    float4 filterInner;     // 0 <= d <= 1
+    float4 filterOuter;     // 1 < d < 2
     float4 grid[81];        // grid point offsets (xy) in canvas units, gridSize x gridSize points row by row
 };
 
@@ -148,6 +149,21 @@ float3 LinearToSrgb(float3 c)
     return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(max(c, 0.0), 1.0 / 2.4) - 0.055;
 }
 
+// The filter works in linear light (HDR: scRGB; SDR with linearLight: the desktop view converts sRGB -> linear, SDR
+// white = 1) or directly on the sRGB values. Everything drawn into the image (test pattern, OSD,
+// cursor) is converted to that working space. Fetch is inlined into every filter tap: keep it small.
+bool LinearSpace()
+{
+    return hdr > 0.5 || linearLight > 0.5;
+}
+
+// Highlight color (crosshair, grid markers) #FFD900 / #00D9FF, in linear light at SDR white.
+float3 Highlight(bool selected)
+{
+    return LinearSpace() ? sdrWhite * (selected ? float3(1.0, 0.693, 0.0) : float3(0.0, 0.693, 1.0))
+                         : (selected ? float3(1.0, 0.85, 0.0) : float3(0.0, 0.85, 1.0));
+}
+
 float3 Fetch(float2 coord)
 {
     float2 texel = coord * size;
@@ -155,7 +171,7 @@ float3 Fetch(float2 coord)
     [branch] if (testPattern > 0.5)
     {
         col = TestPatternColor((canvasRect.xy + coord * canvasRect.zw) * canvasSize);
-        col = hdr > 0.5 ? SrgbToLinear(col) * sdrWhite : col;  // HDR: shown at SDR white
+        col = LinearSpace() ? SrgbToLinear(col) * sdrWhite : col;  // HDR: shown at SDR white
     }
     else
     {
@@ -163,13 +179,13 @@ float3 Fetch(float2 coord)
     }
     // crosshair through the mouse pointer: drawn before the warp, shows how straight desktop lines appear
     [branch] if (crosshairEnabled > 0.5 && any(abs(texel - crosshair) < 1.0))
-        col = (hdr > 0.5 ? sdrWhite : 1.0) * float3(1.0, 0.85, 0.0);
+        col = Highlight(true);
     [branch] if (osdEnabled > 0.5 && all(texel >= osdRect.xy) && all(texel < osdRect.zw))
     {
         // composited before the warp (and below the cursor): appears undistorted on the screen
         float4 o = osdTex.SampleLevel(pointSampler, (texel - osdRect.xy) / (osdRect.zw - osdRect.xy), 0);
         float3 oc = o.rgb;
-        [branch] if (hdr > 0.5)  // SDR image: shown at SDR white
+        [branch] if (LinearSpace())  // SDR image: shown at SDR white
             oc = SrgbToLinear(o.rgb / max(o.a, 1.0 / 255.0)) * o.a * sdrWhite;
         col = col * (1.0 - o.a) + oc;
     }
@@ -179,7 +195,7 @@ float3 Fetch(float2 coord)
         float2 cuv = (texel - cursorOrigin) * cursorInvTex;
         float3 c = cursorColorTex.SampleLevel(pointSampler, cuv, 0).rgb;
         float3 k = cursorFactorTex.SampleLevel(pointSampler, cuv, 0).rgb;
-        [branch] if (hdr > 0.5)
+        [branch] if (LinearSpace())
         {
             // The cursor is an SDR image: show it at SDR white. Inversion (k < 0) works relative to SDR white;
             // elsewhere the (possibly brighter than SDR white) background is kept unclamped.
@@ -194,6 +210,8 @@ float3 Fetch(float2 coord)
     return col;
 }
 
+// Cubic filter of the Mitchell-Netravali family (B, C), as polynomials computed on the CPU. B = 0, C = 1 is cubic
+// convolution with a = -1 ((a + 2) d^3 - (a + 3) d^2 + 1 and a d^3 - 5a d^2 + 8a d - 4a, the sharpest), B = 0, C = 0.5 is Catmull-Rom (less overshoot at hard edges), B = C = 1/3 is Mitchell (softer, almost no overshoot).
 float BicubicWeight(float d)
 {
     d = abs(d);
@@ -201,19 +219,14 @@ float BicubicWeight(float d)
     if (2.0 < d)
         return 0.0;
 
-    const float a = -1.0;
-    float d2 = d * d;
-    float d3 = d * d * d;
-
     if (1.0 < d)
-        return a * d3 - 5.0 * a * d2 + 8.0 * a * d - 4.0 * a;
+        return ((filterOuter.x * d + filterOuter.y) * d + filterOuter.z) * d + filterOuter.w;
 
-    return (a + 2.0) * d3 - (a + 3.0) * d2 + 1.0;
+    return (filterInner.x * d + filterInner.y) * d * d + filterInner.w;
 }
 
-// Same filter as the original, but only the 4x4 texels with non-zero weight are read (the original 5x5 loop always
-// contains a zero-weight row and column) and the weights are computed per axis. floor() instead of fmod() also picks
-// the right texels for negative coordinates.
+// 4x4 texels around the position, weights computed per axis. floor() picks the right texels also for negative
+// coordinates.
 float3 Bicubic(float2 uv, float2 InvResolution)
 {
     float2 pos = uv / InvResolution - 0.5;
@@ -316,7 +329,7 @@ float4 PSMain(VSOut input) : SV_Target
     float2 canvasPos = canvasRect.xy + input.uv * canvasRect.zw;
     float2 uv = canvasPos;
 
-    // free-form grid correction (DesktopWarp addition), before the formula
+    // free-form grid correction, before the formula
     [branch] if (gridEnabled > 0.5)
         uv -= GridOffset(uv);
 
@@ -324,7 +337,7 @@ float4 PSMain(VSOut input) : SV_Target
     float yZoomed = uv.y;
 
     // perform distortion for curved screen (follows a parabola)
-    // pow(yZoomed, ...) as in the original: yZoomed is 0..1 on the canvas (fxc warning X3571 is disabled for it)
+    // pow(yZoomed, ...): yZoomed is 0..1 on the canvas (fxc warning X3571 is disabled for it)
     uv.x += distortionFactorX * (-2.0 * xZoomed + distortionCenterX) * yZoomed * (yZoomed - 1.0);
     uv.y += distortionFactorY * (-2.0 * pow(yZoomed, distortionBowY) + distortionCenterY) * xZoomed * (xZoomed - 1.0);
 
@@ -397,7 +410,7 @@ float4 PSMain(VSOut input) : SV_Target
     {
         float2 d = canvasPos * 2.0 - 1.0;
         float gain = (1.0 + edgeBrightnessX * d.x * d.x + edgeBrightnessY * d.y * d.y) / (1.0 + edgeBrightnessX + edgeBrightnessY);
-        result = hdr > 0.5 ? result * gain : LinearToSrgb(SrgbToLinear(result) * gain);
+        result = (hdr > 0.5 || linearLight > 0.5) ? result * gain : LinearToSrgb(SrgbToLinear(result) * gain);
     }
 
     // grid points of the calibration, drawn on the screen (not warped) where their image content appears
@@ -406,7 +419,8 @@ float4 PSMain(VSOut input) : SV_Target
         float2 p = canvasPos * canvasSize;
         float px = canvasRect.w * canvasSize.y / size.y;  // canvas pixels per output pixel
         float radius = canvasSize.y / 60.0;
-        float white = hdr > 0.5 ? sdrWhite : 1.0;
+        float3 selectedColor = Highlight(true);
+        float3 otherColor = Highlight(false);
         [loop] for (uint i = 0; i < uint(kGridSize * kGridSize); i++)
         {
             float2 m = (float2(i % uint(kGridSize), i / uint(kGridSize)) / (kGridSize - 1) + grid[i].xy) * canvasSize;
@@ -416,7 +430,26 @@ float4 PSMain(VSOut input) : SV_Target
             if (ring < 3.0 * px || (selected && d < 4.0 * px))
                 result = float3(0.0, 0.0, 0.0);
             if (ring < 1.5 * px || (selected && d < 2.5 * px))
-                result = white * (selected ? float3(1.0, 0.85, 0.0) : float3(0.0, 0.85, 1.0));
+                result = selected ? selectedColor : otherColor;
+        }
+    }
+
+    [branch] if (hdr > 0.5)
+    {
+        // The cubic filter overshoots at hard edges. Negative scRGB values are colors outside of sRGB, not black:
+        // they would show as colored fringes.
+        result = max(result, 0.0);
+    }
+    else
+    {
+        [branch] if (linearLight > 0.5)
+            result = LinearToSrgb(saturate(result));
+        // 8-bit output: where the brightness compensation scales the image, the rounding would show as steps in dark
+        // gradients. Noise below half a step breaks them up; exact values (e.g. black) are never changed.
+        [branch] if (dither > 0.5 && (edgeBrightnessX > 0.0 || edgeBrightnessY > 0.0))
+        {
+            float noise = frac(52.9829189 * frac(dot(input.pos.xy, float2(0.06711056, 0.00583715))));  // interleaved gradient noise
+            result += (noise - 0.5) * (0.98 / 255.0);
         }
     }
 
