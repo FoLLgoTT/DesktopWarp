@@ -36,6 +36,7 @@ WarpConstants MakeWarpConstants(const WarpParams& p, unsigned width, unsigned he
     c.canvasSizeY = c.sizeY;
     c.sdrWhite = 1.0f;
     c.antiAliasing = 1.0f;
+    SetFilter(c, 0.0, 1.0);  // filter=sharp
     c.edgeBrightnessX = static_cast<float>(p.edgeBrightnessX);
     c.edgeBrightnessY = static_cast<float>(p.edgeBrightnessY);
     c.gridEnabled = HasGrid(p) ? 1.0f : 0.0f;
@@ -47,6 +48,19 @@ WarpConstants MakeWarpConstants(const WarpParams& p, unsigned width, unsigned he
         c.grid[i][1] = static_cast<float>(p.grid[i * 2 + 1]);
     }
     return c;
+}
+
+void SetFilter(WarpConstants& c, double b, double cc)
+{
+    // Mitchell-Netravali: 6 k(d) = (12 - 9B - 6C) d^3 + (-18 + 12B + 6C) d^2 + (6 - 2B)                for d <= 1
+    //                            (-B - 6C) d^3 + (6B + 30C) d^2 + (-12B - 48C) d + (8B + 24C)      for 1 < d < 2
+    const double inner[4] = { 12 - 9 * b - 6 * cc, -18 + 12 * b + 6 * cc, 0, 6 - 2 * b };
+    const double outer[4] = { -b - 6 * cc, 6 * b + 30 * cc, -12 * b - 48 * cc, 8 * b + 24 * cc };
+    for (int i = 0; i < 4; ++i)
+    {
+        c.filterInner[i] = static_cast<float>(inner[i] / 6.0);
+        c.filterOuter[i] = static_cast<float>(outer[i] / 6.0);
+    }
 }
 
 void SetCanvas(WarpConstants& c, const Canvas& canvas)

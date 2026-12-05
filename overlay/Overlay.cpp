@@ -455,10 +455,12 @@ Overlay::Status Overlay::CopyFrame(IDXGIResource* resource, std::wstring& error)
         return Status::Lost;
     }
 
+    // SDR: the texture is typeless so that it can be read through an _SRGB view (hardware sRGB -> linear, free).
+    const bool sdr = desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
     D3D11_TEXTURE2D_DESC current{};
     if (m_desktop)
         m_desktop->GetDesc(&current);
-    if (!m_desktop || current.Width != desc.Width || current.Height != desc.Height || current.Format != desc.Format)
+    if (!m_desktop || current.Width != desc.Width || current.Height != desc.Height || m_desktopFormat != desc.Format)
     {
         m_desktop.Reset();
         m_desktopView.Reset();
@@ -467,23 +469,48 @@ Overlay::Status Overlay::CopyFrame(IDXGIResource* resource, std::wstring& error)
         td.Height = desc.Height;
         td.MipLevels = 1;
         td.ArraySize = 1;
-        td.Format = desc.Format;
+        td.Format = sdr ? DXGI_FORMAT_B8G8R8A8_TYPELESS : desc.Format;
         td.SampleDesc.Count = 1;
         td.Usage = D3D11_USAGE_DEFAULT;
         td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        HRESULT hr = m_device->CreateTexture2D(&td, nullptr, &m_desktop);
-        if (SUCCEEDED(hr))
-            hr = m_device->CreateShaderResourceView(m_desktop.Get(), nullptr, &m_desktopView);
+        const HRESULT hr = m_device->CreateTexture2D(&td, nullptr, &m_desktop);
         if (FAILED(hr))
         {
             error = L"Could not create the desktop texture: " + HrText(hr);
             m_desktop.Reset();
             return Status::Failed;
         }
+        m_desktopFormat = desc.Format;
     }
+    if (!UpdateDesktopView(error))
+        return Status::Failed;
     m_context->CopyResource(m_desktop.Get(), frame.Get());
     ++m_framesCaptured;
     return Status::Ok;
+}
+
+bool Overlay::UpdateDesktopView(std::wstring& error)
+{
+    // SDR with linear light: _SRGB view, the GPU converts to linear when reading. Switched without a new frame.
+    if (!m_desktop)
+        return true;
+    const bool sdr = m_desktopFormat == DXGI_FORMAT_B8G8R8A8_UNORM;
+    const bool linear = sdr && m_linearLight;
+    if (m_desktopView && linear == m_desktopViewLinear)
+        return true;
+    D3D11_SHADER_RESOURCE_VIEW_DESC vd{};
+    vd.Format = sdr ? (linear ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_B8G8R8A8_UNORM) : m_desktopFormat;
+    vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    vd.Texture2D.MipLevels = 1;
+    m_desktopView.Reset();
+    const HRESULT hr = m_device->CreateShaderResourceView(m_desktop.Get(), &vd, &m_desktopView);
+    if (FAILED(hr))
+    {
+        error = L"Could not create the view of the desktop texture: " + HrText(hr);
+        return false;
+    }
+    m_desktopViewLinear = linear;
+    return true;
 }
 
 Overlay::Status Overlay::Capture(unsigned waitMs, bool& changed, std::wstring& error)
@@ -712,6 +739,8 @@ Overlay::Status Overlay::Tick(const WarpParams& params, const OverlayView& view,
         }
     }
 
+    if (!UpdateDesktopView(error))  // linear light may have been switched in the calibration
+        return Status::Failed;
     WarpConstants c = MakeWarpConstants(params, m_width, m_height);
     ::SetCanvas(c, m_canvas);
     c.testPattern = static_cast<float>(view.testPattern);
@@ -726,6 +755,9 @@ Overlay::Status Overlay::Tick(const WarpParams& params, const OverlayView& view,
     c.hdr = m_hdr ? 1.0f : 0.0f;
     c.sdrWhite = m_hdr ? m_sdrWhite : 1.0f;
     c.antiAliasing = m_antiAliasing ? 1.0f : 0.0f;
+    c.linearLight = (!m_hdr && m_desktopViewLinear) ? 1.0f : 0.0f;  // must match the view of the desktop texture
+    c.dither = m_hdr ? 0.0f : 1.0f;
+    ::SetFilter(c, m_filterB, m_filterC);
     if (m_osdVisible)
     {
         // centered horizontally; vertically centered, near the top or near the bottom of the desktop
@@ -797,8 +829,8 @@ bool Overlay::ProbeCaptureExclusion(bool& excluded, std::wstring& error)
         return false;
     }
     D3D11_TEXTURE2D_DESC desc{};
-    m_desktop->GetDesc(&desc);
-    if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT)
+    m_desktop->GetDesc(&desc);  // SDR: typeless, the captured format is m_desktopFormat
+    if (m_desktopFormat != DXGI_FORMAT_B8G8R8A8_UNORM && m_desktopFormat != DXGI_FORMAT_R16G16B16A16_FLOAT)
     {
         error = L"Capture format is neither BGRA8 nor FP16, test not possible.";
         return false;
@@ -842,7 +874,7 @@ bool Overlay::ProbeCaptureExclusion(bool& excluded, std::wstring& error)
         return false;
     }
     bool magenta = false;
-    if (desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT)
+    if (m_desktopFormat == DXGI_FORMAT_R16G16B16A16_FLOAT)
     {
         const uint16_t* px = static_cast<const uint16_t*>(mapped.pData);  // RGBA, linear scRGB
         const float r = HalfToFloat(px[0]), g = HalfToFloat(px[1]), b = HalfToFloat(px[2]);

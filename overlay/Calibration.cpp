@@ -220,10 +220,15 @@ void Calibration::PushUndo(int target)
     {
         if (m_undo.size() >= kMaxUndo)
             m_undo.erase(m_undo.begin());
-        m_undo.push_back(m_state.params);
+        m_undo.push_back({ m_state.params, m_state.linearLight, m_state.filter });
     }
     m_undoTarget = target;
     m_undoTime = now;
+}
+
+size_t Calibration::RowCount() const
+{
+    return GetParamTable().size() + 2;
 }
 
 void Calibration::MoveGridPoint(int index, double dx, double dy)
@@ -292,11 +297,24 @@ void Calibration::HandleKey(DWORD vk, bool shift, bool ctrl)
             }
             else if (vk == VK_UP)
             {
-                m_selected = (m_selected + table.size() - 1) % table.size();
+                m_selected = (m_selected + RowCount() - 1) % RowCount();
             }
             else if (vk == VK_DOWN)
             {
-                m_selected = (m_selected + 1) % table.size();
+                m_selected = (m_selected + 1) % RowCount();
+            }
+            else if (m_selected == table.size())
+            {
+                PushUndo(static_cast<int>(m_selected));
+                m_state.linearLight = !m_state.linearLight;
+                ++m_state.version;
+            }
+            else if (m_selected == table.size() + 1)
+            {
+                const int count = static_cast<int>(GetFilterTable().size());
+                PushUndo(static_cast<int>(m_selected));
+                m_state.filter = (m_state.filter + (vk == VK_LEFT ? count - 1 : 1)) % count;
+                ++m_state.version;
             }
             else
             {
@@ -342,6 +360,14 @@ void Calibration::HandleKey(DWORD vk, bool shift, bool ctrl)
                 m_state.params.grid[m_gridPoint * 2] = 0.0;
                 m_state.params.grid[m_gridPoint * 2 + 1] = 0.0;
             }
+            else if (m_selected == table.size())
+            {
+                m_state.linearLight = Settings{}.linearLight;
+            }
+            else if (m_selected == table.size() + 1)
+            {
+                m_state.filter = Settings{}.filter;
+            }
             else
             {
                 m_state.params.*table[m_selected].member = table[m_selected].defaultValue;
@@ -353,6 +379,8 @@ void Calibration::HandleKey(DWORD vk, bool shift, bool ctrl)
             PushUndo(-1);
             m_undoTarget = -1000;
             m_state.params = WarpParams{};
+            m_state.linearLight = Settings{}.linearLight;
+            m_state.filter = Settings{}.filter;
             ++m_state.version;
             break;
         case 'Z':
@@ -362,7 +390,9 @@ void Calibration::HandleKey(DWORD vk, bool shift, bool ctrl)
             }
             else
             {
-                m_state.params = m_undo.back();
+                m_state.params = m_undo.back().params;
+                m_state.linearLight = m_undo.back().linearLight;
+                m_state.filter = m_undo.back().filter;
                 m_undo.pop_back();
                 m_undoTarget = -1000;
                 ++m_state.version;
@@ -383,7 +413,9 @@ void Calibration::HandleKey(DWORD vk, bool shift, bool ctrl)
         case 'S':
         {
             std::wstring error;
-            m_message = SaveParams(m_configPath, m_state.params, error) ? L"Saved to " + m_configPath : error;
+            const bool saved = SaveParams(m_configPath, m_state.params, error) &&
+                               SaveImageSettings(m_configPath, m_state.linearLight, m_state.filter, error);
+            m_message = saved ? L"Saved to " + m_configPath : error;
             break;
         }
         case 'P':
@@ -549,6 +581,14 @@ void Calibration::UpdateOsd()
             const double v = m_state.params.*info.member;
             addParam(info.label, FormatValue(v), v, info.barMinimum, info.barMaximum, info.defaultValue, i == m_selected);
         }
+        // image quality ([Settings], saved with S as well); the bar shows the choice, filled from the default
+        const bool hdr = m_state.hdrInfo.rfind(L"on", 0) == 0;
+        addParam(L"Linear light", m_state.linearLight ? (hdr ? L"on (HDR: always)" : L"on") : (hdr ? L"off (HDR: always on)" : L"off"),
+                 m_state.linearLight ? 1.0 : 0.0, 0.0, 1.0, Settings{}.linearLight ? 1.0 : 0.0, m_selected == table.size());
+        const auto& filters = GetFilterTable();
+        const int filter = std::clamp(m_state.filter, 0, static_cast<int>(filters.size()) - 1);
+        addParam(L"Filter", filters[static_cast<size_t>(filter)].label, filter, 0.0, static_cast<double>(filters.size() - 1), Settings{}.filter,
+                 m_selected == table.size() + 1);
     }
     add(Kind::Gap);
 

@@ -24,7 +24,7 @@ add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 add_library(warpcore STATIC src/WarpMath.cpp src/WarpMath.h src/Config.cpp src/Config.h)
 target_include_directories(warpcore PUBLIC src)
 
-# D3D11 port of warping.hlsl
+# D3D11 warp shader
 # Compiled at build time: compiling at runtime takes seconds because of the unrolled filter variants.
 set(_pf86 "ProgramFiles(x86)")
 file(GLOB _sdkBinDirs "$ENV{${_pf86}}/Windows Kits/10/bin/10.*/x64")

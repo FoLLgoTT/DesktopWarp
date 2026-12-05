@@ -4,8 +4,7 @@
 #include <string>
 #include <vector>
 
-// Geometry parameters, identical in name and meaning to the constants in
-// https://github.com/FoLLgoTT/Warping/blob/main/warping.hlsl (except anamorphicFactor, a DesktopWarp addition)
+// Geometry parameters (names as in the INI file)
 struct WarpParams
 {
     double distortionFactorX = 0.0;    // higher = more curved distortion
@@ -55,9 +54,8 @@ struct Vec2
     double y;
 };
 
-// Port of main() in warping.hlsl: maps a normalized output position (0..1, origin top left)
-// to the normalized source position that is shown there. The shader's zoom is 1 because the
-// warp is applied at the native resolution of the display.
+// The warp formula (same as in Warp.hlsl): maps a normalized output position (0..1, origin top left)
+// to the normalized source position that is shown there. The warp is applied at the native resolution of the display.
 Vec2 MapOutputToSource(const WarpParams& params, Vec2 output);
 
 // Interpolated grid offset at a normalized canvas position (Catmull-Rom through the grid points, linear beyond the

@@ -2,17 +2,15 @@
 
 <img src="docs/logo.png" alt="DesktopWarp logo" width="96" align="right">
 
-Warps the entire Windows desktop, including the mouse pointer, for projection onto a curved screen.
-The geometry formula is a 1:1 port of `main()` from
-[FoLLgoTT/Warping `warping.hlsl`](https://github.com/FoLLgoTT/Warping). The parameters have the same names and the same meaning;
-`anamorphicFactor` is added for projectors with an anamorphic lens.
+Warps the entire Windows desktop, including the mouse pointer, for projection onto a curved screen, also with an
+anamorphic lens.
 
 ![Test pattern before and after warping](docs/example.png)
 
 *Built-in test pattern (Ctrl+Alt+Shift+T) with `distortionFactorX=0.05`, `distortionFactorY=0.08`, `distortionBowY=1.1`.
 The mouse pointer is warped together with the desktop.*
 
-`DesktopWarp.exe` works with any DirectX 11 GPU (NVIDIA, AMD, Intel), uses the shader's bicubic filter
+`DesktopWarp.exe` works with any DirectX 11 GPU (NVIDIA, AMD, Intel), uses a bicubic filter
 (widened where the warp shrinks the image, see [Image quality](#image-quality)), supports HDR desktops
 and adds about one frame of latency. It runs in the tray and is configured with `DesktopWarp.ini`.
 
@@ -21,7 +19,7 @@ and adds about one frame of latency. It runs in the tray and is configured with 
 1. The monitor is captured via **Desktop Duplication** (GPU texture, no CPU copies).
 2. The mouse pointer is composited into the captured image using its real raster operation:
    alpha pointers, mask pointers and inverting pointers such as the text I-beam.
-3. The **pixel shader from `warping.hlsl`**, including its bicubic filter, renders the warped image into a
+3. A **pixel shader** with a bicubic filter renders the warped image into a
    DirectComposition window that covers the monitor. The window is
    - always on top,
    - click-through,
@@ -71,13 +69,15 @@ version. If the overlay starts before the display is ready, it retries automatic
 The calibration (`--calibrate`, hotkey or tray menu) shows an on-screen display directly in the overlay. It is drawn
 into the desktop image before the warp, so it appears on the screen exactly like the desktop and stays readable while you
 correct the geometry. Each parameter is shown as a bar over its usual range, filled from the default value (marked) to
-the current one. Every change is applied immediately:
+the current one. Below the geometry, **Linear light** (on/off) and **Filter** (sharp, Catmull-Rom, Mitchell) set the
+image quality (see [Image quality](#image-quality)); S saves them as `linearLight` and `filter` in `[Settings]`. Every
+change is applied immediately:
 
 | Key | Function |
 |---|---|
 | Up/Down | select parameter |
-| Left/Right | change value (Shift = finer, Ctrl = coarser) |
-| R / 0 | reset the parameter / all parameters and the grid |
+| Left/Right | change value (Shift = finer, Ctrl = coarser), switch linear light, next/previous filter |
+| R / 0 | reset the parameter / all parameters, the grid, linear light and the filter |
 | Ctrl+Z | undo (repeated changes of the same value count as one step) |
 | G | grid mode on/off (see below) |
 | T | next test pattern: geometry, convergence (fine 1-pixel grid), white, 50 % gray, off |
@@ -196,13 +196,27 @@ instead, which Windows delivers tone mapped (changing it rebuilds the overlay).
 
 ## Image quality
 
-The filter is the bicubic filter of `warping.hlsl`. Where the warp shrinks the image, for example with the
+The image is resampled with a bicubic filter (4x4 source pixels). Where the warp shrinks the image, for example with the
 anamorphic squeeze (1.33 source pixels per output pixel) or a barrel correction, a fixed 4x4 filter would skip
 source pixels: fine text and patterns would flicker and show moiré. With `[Settings] antiAliasing=on` (default) the
 filter is widened in these areas by the local shrink factor (per axis, up to 3) so that it covers every source pixel.
-A slight shrink up to 10 % (typical for a curved screen) hardly aliases and keeps the original filter; above it the
-filter widens gradually and reaches the full shrink factor at 1.5. Where the warp does not shrink the image, the result
-is exactly the original filter. `antiAliasing=off` always uses the 4x4 filter.
+A slight shrink up to 10 % (typical for a curved screen) hardly aliases and keeps the 4x4 filter; above it the
+filter widens gradually and reaches the full shrink factor at 1.5. Where the warp does not shrink the image, the 4x4
+filter is used unchanged. `antiAliasing=off` always uses the 4x4 filter.
+
+Further settings in `[Settings]`:
+
+| Setting | Effect |
+|---|---|
+| `linearLight=on` (default) | SDR is filtered in linear light: the desktop is read through an sRGB view (the GPU converts for free) and encoded again at the end. Between two pixels a thin bright line or text keeps its brightness instead of getting darker and thinner, and colored edges get no dark fringes; where the warp shrinks the image (anamorphic squeeze), fine patterns keep their average brightness. Aliasing on fine detail is slightly weaker. In exchange, thin dark lines on a bright background (dark text in light mode) get a little lighter. `off` filters the sRGB values directly: bright and dark details are softened about equally. HDR is always linear. |
+| `filter=sharp` (default) | Cubic convolution with a = -1: the sharpest, with light and dark seams next to hard edges. `catmullrom` overshoots about half as much, `mitchell` is softer and has almost no seams. |
+
+- With the brightness compensation (`edgeBrightnessX/Y`) the 8-bit SDR output is dithered with noise below half a
+  step, so dark gradients show no bands. Values that lie exactly on a step, such as black, stay unchanged.
+- In HDR, values below zero (overshoot of the filter at hard edges) are cut off: in scRGB they would be colors outside
+  of sRGB and show as colored fringes.
+- Cost at 3840x2160 on an RTX 3060 Ti: `linearLight=on` about 0.02 to 0.04 ms per frame, the choice of `filter` none.
+  With `linearLight=on` the OSD and the mouse pointer are blended in linear light, as in HDR.
 
 GPU time per frame at 3840x2160 on an RTX 3060 Ti (rendering only happens when the image changes):
 
@@ -290,7 +304,8 @@ Tests:
 - `WarpShaderTests` renders the shader with the D3D11 software rasterizer (WARP) over a texture that contains its own
   coordinates. It checks the mapping against the CPU formula, the black border, canvas letterboxing/pillarboxing,
   the anti-aliasing filter, the grid correction (3 x 3 to 9 x 9), the test patterns, the edge brightness, the
-  crosshair and grid markers, and the mouse pointer and OSD compositing in SDR and HDR.
+  crosshair and grid markers, the mouse pointer and OSD compositing in SDR, SDR linear light and HDR, the cubic filter
+  variants, the exact 8-bit round trip and the brightness of thin lines in linear light, the HDR clamp and the dithering.
 
 With Ninja, the compiler always runs with English messages (`VSLANG=1033`): Ninja finds the header dependencies in
 the `/showIncludes` output, whose wording depends on the Visual Studio language.

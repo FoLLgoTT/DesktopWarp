@@ -17,14 +17,16 @@ struct WarpConstants
     float cursorMinX, cursorMinY, cursorMaxX, cursorMaxY;    // clipped cursor area in source texels
     float cursorOriginX, cursorOriginY, cursorInvTexX, cursorInvTexY;
     float canvasOriginX, canvasOriginY, canvasScaleX, canvasScaleY; // desktop area in normalized canvas coordinates
-    float canvasSizeX, canvasSizeY, anamorphicFactor, padding0;       // canvas in pixels, lens stretch (1 = none)
+    float canvasSizeX, canvasSizeY, anamorphicFactor, dither;         // canvas in pixels, lens stretch (1 = none), SDR dithering
     // hdr: source and target are linear scRGB (FP16) instead of 8-bit sRGB. sdrWhite: scRGB value of SDR white
     // (1 = 80 nits), used for the cursor and the test pattern. antiAliasing: widen the filter where the warp shrinks.
-    float hdr, sdrWhite, antiAliasing, padding1;
+    // linearLight: SDR, the desktop view is _SRGB and the filter works in linear light.
+    float hdr, sdrWhite, antiAliasing, linearLight;
     float osdMinX, osdMinY, osdMaxX, osdMaxY;    // on-screen display area in source texels
     float osdEnabled, edgeBrightnessX, edgeBrightnessY, gridEnabled;
     float crosshairX, crosshairY, crosshairEnabled, gridMarkers;  // crosshair through this source texel; grid point markers
     float gridSelected, gridSize, padding2, padding3;            // highlighted grid point (index, -1 = none), points per row
+    float filterInner[4], filterOuter[4];                        // cubic filter polynomials, set with SetFilter
     float grid[WarpParams::kMaxGridSize * WarpParams::kMaxGridSize][4];  // offset x, y in canvas units, unused, unused
 };
 
@@ -40,11 +42,15 @@ enum TestPatternKind : int
 };
 static_assert(sizeof(WarpConstants) % 16 == 0);
 
+// Cubic filter of the Mitchell-Netravali family: B = 0, C = 1 sharp (cubic convolution a = -1, the default of
+// MakeWarpConstants), 0, 0.5 Catmull-Rom, 1/3, 1/3 Mitchell.
+void SetFilter(WarpConstants& constants, double b, double c);
+
 // Canvas = desktop unless SetCanvas is called.
 WarpConstants MakeWarpConstants(const WarpParams& params, unsigned width, unsigned height);
 void SetCanvas(WarpConstants& constants, const Canvas& canvas);
 
-// Port of warping.hlsl (geometry + bicubic filtering) as a D3D11 full screen pass.
+// Warp (geometry + bicubic filtering) as a D3D11 full screen pass.
 class WarpPass
 {
 public:

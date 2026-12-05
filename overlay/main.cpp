@@ -1,5 +1,4 @@
-// DesktopWarp: warps the Windows desktop with the formula of https://github.com/FoLLgoTT/Warping
-// by capturing it (Desktop Duplication) and showing the warped image in a click-through overlay.
+// DesktopWarp: warps the Windows desktop for curved projection screens by capturing it (Desktop Duplication) and showing the warped image in a click-through overlay.
 
 #include "App.h"
 #include "Autostart.h"
@@ -19,7 +18,7 @@ namespace
     {
         std::wstring text =
             L"DesktopWarp - warps the Windows desktop (including the mouse pointer) for curved screens\n"
-            L"Formula: https://github.com/FoLLgoTT/Warping (warping.hlsl), works with any DirectX 11 graphics card.\n\n"
+            L"Works with any DirectX 11 graphics card.\n\n"
             L"Usage: DesktopWarp [options]\n\n"
             L"  --list                list monitors\n"
             L"  --autostart on|off    start with Windows (this exe, plus --config if given), then exit\n"
@@ -37,7 +36,7 @@ namespace
             L"Controls: tray icon or hotkeys\n"
             L"  Ctrl+Alt+Shift+W  warp on/off           Ctrl+Alt+Shift+T  test pattern\n"
             L"  Ctrl+Alt+Shift+K  calibrate             Ctrl+Alt+Shift+Q  quit\n\n"
-            L"Parameters (as in the shader, plus anamorphicFactor):\n";
+            L"Parameters:\n";
         for (const auto& info : GetParamTable())
         {
             wchar_t line[96];
