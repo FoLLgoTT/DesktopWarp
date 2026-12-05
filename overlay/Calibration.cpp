@@ -2,6 +2,7 @@
 
 #include "Config.h"
 #include "CursorHider.h"
+#include "Log.h"
 #include "resource.h"
 
 #include <Windows.h>
@@ -46,9 +47,12 @@ Calibration::~Calibration()
 
 bool Calibration::Start(std::wstring& error)
 {
-    FreeConsole();  // detach from a parent console, if any
+    // Detach from a parent console, if any (its shell reads the same input); the log goes there again afterwards.
+    LogSuspendConsole();
+    FreeConsole();
     if (!AllocConsole())
     {
+        LogResumeConsole();
         error = L"Could not open the console.";
         m_finished = true;
         return false;
@@ -176,6 +180,7 @@ void Calibration::ThreadMain()
                 ++m_state.version;
                 break;
             case '0':
+            case VK_NUMPAD0:
                 m_state.params = WarpParams{};
                 ++m_state.version;
                 break;
@@ -221,5 +226,6 @@ void Calibration::ThreadMain()
     CloseHandle(out);
     SetConsoleCtrlHandler(ConsoleCtrlHandler, FALSE);
     FreeConsole();
+    LogResumeConsole();
     m_finished = true;
 }

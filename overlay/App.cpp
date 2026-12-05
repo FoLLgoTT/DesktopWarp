@@ -57,22 +57,28 @@ namespace
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
+    // The limits come from the parameter table, the same ones the INI, the command line and the calibration use.
     bool ValidateParams(const WarpParams& p, std::wstring& error)
     {
-        if (p.trapezTop <= 0 || p.trapezBottom <= 0)
+        for (const auto& info : GetParamTable())
         {
-            error = L"trapezTop and trapezBottom must be > 0.";
-            return false;
+            if (!(p.*info.member >= info.minimum))
+            {
+                wchar_t text[128];
+                swprintf_s(text, L"%s must be at least %g.", info.name, info.minimum);
+                error = text;
+                return false;
+            }
         }
-        if (p.distortionBowY <= 0)
+        return true;
+    }
+
+    bool SameParams(const WarpParams& a, const WarpParams& b)
+    {
+        for (const auto& info : GetParamTable())
         {
-            error = L"distortionBowY must be > 0.";
-            return false;
-        }
-        if (p.anamorphicFactor <= 0)
-        {
-            error = L"anamorphicFactor must be > 0.";
-            return false;
+            if (a.*info.member != b.*info.member)
+                return false;
         }
         return true;
     }
@@ -119,7 +125,7 @@ namespace
         static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
         LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
-        bool LoadSettings(bool initial);
+        bool LoadSettings(bool initial, bool fileChanged = false);
         void CheckConfigChanged();
         bool CreateOverlay();
         void DestroyOverlay();
@@ -147,6 +153,9 @@ namespace
         ULONGLONG m_nextCanvasCheck = 0;
         std::filesystem::file_time_type m_configTime{};
         ULONGLONG m_nextConfigCheck = 0;
+        ULONGLONG m_reloadAt = 0;          // INI changed: reload at this time (the editor may still be writing), 0 = none
+        bool m_shownEnabled = true;        // last "enabled" state shown in the log and the tray tip
+        unsigned m_canvasFailures = 0;     // consecutive canvas checks that did not match the desktop
         std::vector<std::wstring> m_anamorphicOffProcesses;
         std::wstring m_anamorphicPausedBy;
         ULONGLONG m_nextProcessCheck = 0;
@@ -257,7 +266,7 @@ namespace
         UpdateTrayTip();
     }
 
-    bool App::LoadSettings(bool initial)
+    bool App::LoadSettings(bool initial, bool fileChanged)
     {
         Config config;
         std::wstring error;
@@ -300,29 +309,50 @@ namespace
         m_configTime = WriteTime(path);
         m_anamorphicOffProcesses = config.settings.anamorphicOffProcesses;
         m_nextProcessCheck = 0;
+
+        bool keptCalibration = false;
         {
             std::lock_guard lock(m_state.mutex);
-            m_state.params = config.params;
+            // An INI changed on disk must not throw away values that are being calibrated and not saved yet
+            // (saving from the calibration writes the same values, so that case reloads normally).
+            keptCalibration = fileChanged && m_calibration && !SameParams(config.params, m_state.params);
+            if (!keptCalibration)
+                m_state.params = config.params;
             ++m_state.version;
         }
         if (!initial)
-            Log(L"Configuration reloaded.");
+        {
+            if (keptCalibration)
+                Log(L"Configuration reloaded, but the geometry from the INI was not applied because the calibration is running "
+                    L"(save there with S, or use \"Reload configuration\" in the tray menu).");
+            else
+                Log(L"Configuration reloaded.");
+            if (!m_options.paramOverrides.empty() && !keptCalibration)
+            {
+                Log(L"Note: the parameters from the command line were replaced by the values from the INI.");
+                m_options.paramOverrides.clear();
+            }
+        }
         return true;
     }
 
     void App::CheckConfigChanged()
     {
         const ULONGLONG now = GetTickCount64();
+        if (m_reloadAt != 0 && now >= m_reloadAt)
+        {
+            m_reloadAt = 0;
+            const auto time = WriteTime(m_options.configPath);
+            if (!LoadSettings(false, true))
+                m_configTime = time;  // keep the old values until the file changes again
+            return;
+        }
         if (now < m_nextConfigCheck)
             return;
         m_nextConfigCheck = now + 500;
         const auto time = WriteTime(m_options.configPath);
-        if (time != std::filesystem::file_time_type{} && time != m_configTime)
-        {
-            Sleep(50);  // let the editor finish writing
-            if (!LoadSettings(false))
-                m_configTime = time;  // keep the old values until the file changes again
-        }
+        if (m_reloadAt == 0 && time != std::filesystem::file_time_type{} && time != m_configTime)
+            m_reloadAt = now + 50;  // let the editor finish writing, without blocking the render loop
     }
 
     bool App::CreateOverlay()
@@ -364,11 +394,24 @@ namespace
 
         Canvas canvas;
         std::wstring description, error;
-        if (!DetectCanvas(m_overlay->Output().deviceName, m_overlay->Width(), m_overlay->Height(), m_canvasSpec, canvas, description, error))
+        if (DetectCanvas(m_overlay->Output().deviceName, m_overlay->Width(), m_overlay->Height(), m_canvasSpec, canvas, description, error))
+        {
+            m_canvasFailures = 0;
+        }
+        else if (++m_canvasFailures < 3)
         {
             Log(error + L" Rebuilding overlay.");
             m_rebuild = true;
             return;
+        }
+        else
+        {
+            // The display configuration keeps disagreeing with the captured desktop: do not rebuild (and flicker)
+            // forever, use the desktop as canvas until it matches again.
+            const double w = m_overlay->Width(), h = m_overlay->Height();
+            canvas = { w, h, { 0.0, 0.0, w, h } };
+            description = L"Canvas " + std::to_wstring(m_overlay->Width()) + L"x" + std::to_wstring(m_overlay->Height()) +
+                          L" = desktop (" + error + L" The display configuration does not match the desktop.)";
         }
         if (description == m_canvasDescription)
             return;
@@ -565,14 +608,10 @@ namespace
 
     void App::ToggleEnabled()
     {
-        bool enabled;
-        {
-            std::lock_guard lock(m_state.mutex);
-            enabled = m_state.enabled = !m_state.enabled;
-            ++m_state.version;
-        }
-        Log(enabled ? L"Warp on." : L"Warp off.");
-        UpdateTrayTip();
+        // Log and tray tip follow in the main loop, which also sees changes made by the calibration.
+        std::lock_guard lock(m_state.mutex);
+        m_state.enabled = !m_state.enabled;
+        ++m_state.version;
     }
 
     void App::ToggleTestPattern()
@@ -727,6 +766,12 @@ namespace
                 params = m_state.params;
                 enabled = m_state.enabled;
                 testPattern = m_state.testPattern;
+            }
+            if (enabled != m_shownEnabled)
+            {
+                m_shownEnabled = enabled;
+                Log(enabled ? L"Warp on." : L"Warp off.");
+                UpdateTrayTip();
             }
             UpdateAnamorphicPause(params.anamorphicFactor);
             if (!m_anamorphicPausedBy.empty())

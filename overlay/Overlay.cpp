@@ -432,6 +432,9 @@ Overlay::Status Overlay::Capture(unsigned waitMs, bool& changed, std::wstring& e
         return Status::Failed;
     }
 
+    if (info.PointerShapeBufferSize > 0)
+        m_cursorShapeChanged = true;
+
     bool ok = true;
     // TotalMetadataBufferSize > 0 means dirty/move rects, i.e. real desktop changes
     // (our own presents are excluded from capture and produce frames without changes).
@@ -526,13 +529,17 @@ const Overlay::CursorImage* Overlay::GetCursorImage(HCURSOR cursor)
 
 bool Overlay::UpdateCursor()
 {
-    // Cursor handles can be destroyed and reused by applications, so the cache is rebuilt regularly.
+    // Cursor handles can be destroyed and reused by applications with a different image. Desktop Duplication reports
+    // shape changes; as it may not do so while the system cursor is hidden, the cache is also rebuilt now and then.
     const ULONGLONG now = GetTickCount64();
-    if (now - m_cursorCacheTime > 2000 || m_cursorCache.size() > 64)
+    bool flushed = false;
+    if (m_cursorShapeChanged || now - m_cursorCacheTime > 10000 || m_cursorCache.size() > 64)
     {
         m_cursorCache.clear();
         m_cursor = nullptr;
         m_cursorCacheTime = now;
+        m_cursorShapeChanged = false;
+        flushed = true;
     }
 
     CURSORINFO ci{ sizeof(ci) };
@@ -544,7 +551,8 @@ bool Overlay::UpdateCursor()
     if (!m_cursor || handle != m_cursorHandle)
         m_cursor = handle ? GetCursorImage(handle) : nullptr;
 
-    const bool changed = handle != m_cursorHandle || inside != m_cursorInside ||
+    // A rebuilt image may differ although handle and position are the same.
+    const bool changed = (flushed && handle) || handle != m_cursorHandle || inside != m_cursorInside ||
                          (handle && (ci.ptScreenPos.x != m_cursorPos.x || ci.ptScreenPos.y != m_cursorPos.y));
     m_cursorHandle = handle;
     m_cursorInside = inside;
@@ -596,7 +604,7 @@ Overlay::Status Overlay::Tick(const WarpParams& params, bool testPattern, unsign
     if (!m_desktop)
         return Status::Ok;
 
-    UpdateCursor();
+    const bool cursorChanged = UpdateCursor();
 
     WarpConstants c = MakeWarpConstants(params, m_width, m_height);
     ::SetCanvas(c, m_canvas);
@@ -616,7 +624,7 @@ Overlay::Status Overlay::Tick(const WarpParams& params, bool testPattern, unsign
         c.cursorInvTexY = 1.0f / m_cursor->height;
     }
 
-    if (changed || !m_rendered || std::memcmp(&c, &m_lastConstants, sizeof(c)) != 0)
+    if (changed || cursorChanged || !m_rendered || std::memcmp(&c, &m_lastConstants, sizeof(c)) != 0)
     {
         const Status s = RenderAndPresent(c, error);
         if (s != Status::Ok)
