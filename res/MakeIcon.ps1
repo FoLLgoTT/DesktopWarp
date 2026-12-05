@@ -1,4 +1,5 @@
 # Generates DesktopWarp.ico: a curved (concave) projection screen with a warp grid.
+# Also writes docs\logo.png (README) and docs\social-preview.png (GitHub social preview) with the same drawing.
 # Run with Windows PowerShell: powershell -ExecutionPolicy Bypass -File res\MakeIcon.ps1
 
 Add-Type -AssemblyName System.Drawing
@@ -120,3 +121,40 @@ $w.Flush()
 $target = Join-Path $PSScriptRoot 'DesktopWarp.ico'
 [System.IO.File]::WriteAllBytes($target, $out.ToArray())
 Write-Output "Written: $target ($($out.Length) bytes, sizes $($sizes -join ', '))"
+
+# README logo and GitHub social preview (Settings > General > Social preview, 1280x640)
+$docs = Join-Path (Split-Path $PSScriptRoot) 'docs'
+
+$logo = New-IconImage 128
+$target = Join-Path $docs 'logo.png'
+$logo.Save($target, [System.Drawing.Imaging.ImageFormat]::Png)
+$logo.Dispose()
+Write-Output "Written: $target"
+
+$preview = New-Object System.Drawing.Bitmap 1280, 640, ([System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+$g = [System.Drawing.Graphics]::FromImage($preview)
+$g.SmoothingMode = 'AntiAlias'
+$g.InterpolationMode = 'HighQualityBicubic'
+$g.TextRenderingHint = 'AntiAliasGridFit'
+$background = New-Object System.Drawing.Drawing2D.LinearGradientBrush (New-Object System.Drawing.PointF 0, 0),
+	(New-Object System.Drawing.PointF 1280, 640), (New-Color '#1B2433'), (New-Color '#0B1018')
+$g.FillRectangle($background, 0, 0, 1280, 640)
+$icon = New-IconImage 400
+$g.DrawImage($icon, 90, 120, 400, 400)
+$icon.Dispose()
+
+$white = New-Object System.Drawing.SolidBrush (New-Color '#F2F8FF')
+$light = New-Object System.Drawing.SolidBrush (New-Color '#AFC4E3')
+$accent = New-Object System.Drawing.SolidBrush (New-Color '#4F86D6')
+$titleFont = New-Object System.Drawing.Font 'Segoe UI Semibold', 76, ([System.Drawing.FontStyle]::Regular), ([System.Drawing.GraphicsUnit]::Pixel)
+$textFont = New-Object System.Drawing.Font 'Segoe UI', 32, ([System.Drawing.FontStyle]::Regular), ([System.Drawing.GraphicsUnit]::Pixel)
+$smallFont = New-Object System.Drawing.Font 'Segoe UI', 26, ([System.Drawing.FontStyle]::Regular), ([System.Drawing.GraphicsUnit]::Pixel)
+$g.DrawString('DesktopWarp', $titleFont, $white, 540, 190)
+$g.DrawString("Warps the whole Windows desktop`nfor curved projection screens", $textFont, $light, 546, 300)
+$g.FillRectangle($accent, 550, 412, 80, 4)
+$g.DrawString("Geometry  $([char]0x00B7)  Grid correction  $([char]0x00B7)  Anamorphic lens  $([char]0x00B7)  HDR", $smallFont, $light, 546, 436)
+
+$target = Join-Path $docs 'social-preview.png'
+$preview.Save($target, [System.Drawing.Imaging.ImageFormat]::Png)
+foreach ($o in $titleFont, $textFont, $smallFont, $white, $light, $accent, $background, $g, $preview) { $o.Dispose() }
+Write-Output "Written: $target"
