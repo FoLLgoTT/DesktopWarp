@@ -105,6 +105,11 @@ of the formula, so set the formula parameters first.
 Press G in the calibration: the points appear as circles on the screen (the selected one in yellow) and the geometry
 test pattern is switched on.
 
+![Grid calibration with a 4 x 4 grid](docs/grid.png)
+
+*Grid mode with a 4 x 4 grid: six points moved on top of `distortionFactorX=0.03`, `distortionFactorY=0.05`. The panel
+is part of the desktop image and is warped with it.*
+
 | Input | Function |
 |---|---|
 | Mouse | drag a point with the left button (Shift = finer); clicks elsewhere work as usual |
