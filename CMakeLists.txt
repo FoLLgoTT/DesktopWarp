@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(DesktopWarp VERSION 1.0.1 LANGUAGES CXX RC)
+project(DesktopWarp VERSION 1.1.0 LANGUAGES CXX RC)
 
 # Ninja reads the header dependencies from the /showIncludes output of cl, whose prefix depends on the UI language
 # ("Note: including file:", "Hinweis: Einlesen der Datei:", ...). It is detected once at configure time, so a build
