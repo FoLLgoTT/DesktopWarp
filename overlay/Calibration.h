@@ -60,7 +60,7 @@ private:
     static LRESULT CALLBACK MouseProc(int code, WPARAM wParam, LPARAM lParam);
     bool IsCalibrationKey(DWORD vk, bool ctrl) const;
     static bool AlwaysPassesThrough(DWORD vk);  // modifiers, lock keys, volume/media keys, Print
-    void HandleKey(DWORD vk);
+    void HandleKey(DWORD vk, bool shift, bool ctrl);
     bool HandleMouse(WPARAM message, POINT pt);  // true = swallow
     void SetGridMode(bool on);
     void PushUndo(int target);                    // call with the mutex held, before a change
@@ -85,6 +85,11 @@ private:
     int m_position = 0;
     std::wstring m_message;
     bool m_close = false;
+    bool m_osdPending = false;   // the OSD is updated after the hook procedure returns
+    // view before the calibration, restored when it closes
+    bool m_savedEnabled = true;
+    int m_savedTestPattern = 0;
+    bool m_savedCrosshair = false;
     std::vector<WarpParams> m_undo;
     int m_undoTarget = -1000;    // what the last undo entry was for: repeated changes of the same thing are merged
     ULONGLONG m_undoTime = 0;

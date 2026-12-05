@@ -7,9 +7,16 @@
 #include <algorithm>
 #include <cmath>
 #include <future>
+#include <memory>
 
 namespace
 {
+    // Posted by the keyboard hook to the calibration thread: wParam = virtual key, lParam = modifier flags.
+    // The hook procedure itself must return quickly, otherwise Windows removes it without notice.
+    constexpr UINT kKeyMessage = WM_APP + 1;
+    constexpr LPARAM kShiftFlag = 1;
+    constexpr LPARAM kCtrlFlag = 2;
+
     // The hook procedures have no context parameter; only one calibration runs at a time.
     std::atomic<Calibration*> g_active{ nullptr };
 
@@ -71,20 +78,28 @@ bool Calibration::Start(std::wstring& error)
         m_finished = true;
         return false;
     }
-    std::promise<bool> started;
-    auto result = started.get_future();
-    m_thread = std::thread([this, &started] {
+    {
+        std::lock_guard lock(m_state.mutex);
+        m_savedEnabled = m_state.enabled;
+        m_savedTestPattern = m_state.testPattern;
+        m_savedCrosshair = m_state.crosshair;
+    }
+    // shared: the thread may still be inside set_value when this function has returned
+    auto started = std::make_shared<std::promise<DWORD>>();  // 0 = hook installed, otherwise the error code
+    auto result = started->get_future();
+    m_thread = std::thread([this, started] {
         m_threadId = GetCurrentThreadId();
         m_hook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardProc, GetModuleHandleW(nullptr), 0);
-        started.set_value(m_hook != nullptr);
+        const DWORD hookError = m_hook ? 0 : GetLastError();  // thread-local, read it here
+        started->set_value(m_hook ? 0 : (hookError != 0 ? hookError : ERROR_GEN_FAILURE));
         if (m_hook)
             ThreadMain();
     });
-    if (!result.get())
+    if (const DWORD hookError = result.get(); hookError != 0)
     {
         m_thread.join();
         g_active = nullptr;
-        error = L"Could not install the keyboard hook for the calibration: " + HrText(HRESULT_FROM_WIN32(GetLastError()));
+        error = L"Could not install the keyboard hook for the calibration: " + HrText(HRESULT_FROM_WIN32(hookError));
         m_finished = true;
         return false;
     }
@@ -170,10 +185,13 @@ LRESULT CALLBACK Calibration::KeyboardProc(int code, WPARAM wParam, LPARAM lPara
         const auto* key = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
         // Combinations with Alt or the Windows key pass through (global hotkeys such as Ctrl+Alt+Shift+K, Alt+Tab).
         const bool passThrough = (key->flags & LLKHF_ALTDOWN) || KeyDown(VK_LWIN) || KeyDown(VK_RWIN);
-        if (!passThrough && self->IsCalibrationKey(key->vkCode, KeyDown(VK_CONTROL)))
+        const bool ctrl = KeyDown(VK_CONTROL);
+        if (!passThrough && self->IsCalibrationKey(key->vkCode, ctrl))
         {
+            // handled on the calibration thread after the hook returns (saving the INI can take a while)
             if (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN)
-                self->HandleKey(key->vkCode);
+                PostThreadMessageW(self->m_threadId, kKeyMessage, key->vkCode,
+                                   (KeyDown(VK_SHIFT) ? kShiftFlag : 0) | (ctrl ? kCtrlFlag : 0));
             return 1;  // swallow key down and up: the key belongs to the calibration while it is open
         }
         if (!passThrough && self->m_blockAllKeys && !AlwaysPassesThrough(key->vkCode))
@@ -243,11 +261,9 @@ void Calibration::SetGridMode(bool on)
     }
 }
 
-void Calibration::HandleKey(DWORD vk)
+void Calibration::HandleKey(DWORD vk, bool shift, bool ctrl)
 {
     const auto& table = GetParamTable();
-    const bool shift = KeyDown(VK_SHIFT);
-    const bool ctrl = KeyDown(VK_CONTROL);
     if (vk == 'G')
     {
         SetGridMode(!m_gridMode);
@@ -394,6 +410,14 @@ bool Calibration::HandleMouse(WPARAM message, POINT pt)
         return false;
     if (m_dragging)
     {
+        // The button-up can get lost (e.g. UAC prompt or Ctrl+Alt+Del during the drag): end the drag when the button
+        // is no longer held, otherwise every mouse movement would be swallowed. GetAsyncKeyState sees the physical
+        // buttons, the hook the logical ones.
+        if (message == WM_MOUSEMOVE && !KeyDown(GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON))
+        {
+            m_dragging = false;
+            return false;
+        }
         if (message == WM_MOUSEMOVE)
         {
             // The pointer is held in place while dragging: it is part of the image and moves on the screen together
@@ -411,7 +435,7 @@ bool Calibration::HandleMouse(WPARAM message, POINT pt)
                     MoveGridPoint(m_gridPoint, dx, dy);
                 }
             }
-            UpdateOsd();
+            m_osdPending = true;  // after the hook returns
             return true;
         }
         if (message == WM_LBUTTONUP)
@@ -460,7 +484,7 @@ bool Calibration::HandleMouse(WPARAM message, POINT pt)
         m_dragAnchor = pt;
         m_message.clear();
     }
-    UpdateOsd();
+    m_osdPending = true;
     return true;
 }
 
@@ -572,12 +596,16 @@ void Calibration::ThreadMain()
         {
             if (msg.message == WM_QUIT)
                 quit = true;
-            DispatchMessageW(&msg);
+            else if (msg.message == kKeyMessage && msg.hwnd == nullptr)
+                HandleKey(static_cast<DWORD>(msg.wParam), (msg.lParam & kShiftFlag) != 0, (msg.lParam & kCtrlFlag) != 0);
+            else
+                DispatchMessageW(&msg);
         }
-        // changes from elsewhere: tray menu, hotkeys, configuration file, canvas, HDR
-        if (m_state.version != shownVersion)
+        // changes from elsewhere: tray menu, hotkeys, configuration file, canvas, HDR; mouse drags
+        if (m_state.version != shownVersion || m_osdPending)
         {
             shownVersion = m_state.version;
+            m_osdPending = false;
             UpdateOsd();
         }
     }
@@ -587,16 +615,17 @@ void Calibration::ThreadMain()
     m_hook = nullptr;
     g_active = nullptr;
     {
-        // leave the normal view: OSD, test pattern and crosshair off, warp on again (W only compares while calibrating)
+        // back to the view from before the calibration: OSD off; warp, test pattern and crosshair as they were
+        // (W, T and X only change them while calibrating)
         std::lock_guard lock(m_state.mutex);
         m_state.osd.clear();
         m_state.gridMarkers = false;
         m_state.gridSelected = -1;
-        if (m_state.testPattern != kPatternOff || m_state.crosshair || !m_state.enabled)
+        if (m_state.testPattern != m_savedTestPattern || m_state.crosshair != m_savedCrosshair || m_state.enabled != m_savedEnabled)
         {
-            m_state.testPattern = kPatternOff;
-            m_state.crosshair = false;
-            m_state.enabled = true;
+            m_state.testPattern = m_savedTestPattern;
+            m_state.crosshair = m_savedCrosshair;
+            m_state.enabled = m_savedEnabled;
             ++m_state.version;
         }
     }
