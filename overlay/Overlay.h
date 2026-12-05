@@ -105,6 +105,7 @@ private:
 
     std::unordered_map<HCURSOR, CursorImage> m_cursorCache;
     ULONGLONG m_cursorCacheTime = 0;
+    bool m_cursorShapeChanged = false;  // reported by Desktop Duplication: cached images may be outdated
     const CursorImage* m_cursor = nullptr;
     HCURSOR m_cursorHandle = nullptr;
     POINT m_cursorPos{};

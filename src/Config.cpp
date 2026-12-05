@@ -15,16 +15,28 @@ namespace
     std::wstring ReadString(const std::wstring& path, const wchar_t* section, const wchar_t* key, bool* present = nullptr)
     {
         const wchar_t missing[] = L"\x01";
-        wchar_t buffer[1024] = {};
-        GetPrivateProfileStringW(section, key, missing, buffer, static_cast<DWORD>(std::size(buffer)), path.c_str());
+        std::vector<wchar_t> buffer(1024);
+        for (;;)
+        {
+            const DWORD length = GetPrivateProfileStringW(section, key, missing, buffer.data(), static_cast<DWORD>(buffer.size()), path.c_str());
+            if (length + 1 < buffer.size() || buffer.size() >= 65536)  // length == size - 1: truncated
+                break;
+            buffer.assign(buffer.size() * 2, L'\0');
+        }
         if (present)
-            *present = wcscmp(buffer, missing) != 0;
-        if (wcscmp(buffer, missing) == 0)
+            *present = wcscmp(buffer.data(), missing) != 0;
+        if (wcscmp(buffer.data(), missing) == 0)
             return {};
-        std::wstring value = buffer;
-        const auto comment = value.find_first_of(L";#");
-        if (comment != std::wstring::npos)
-            value.erase(comment);
+        std::wstring value = buffer.data();
+        // ";" or "#" start a comment at the beginning or after whitespace, so they can still be part of a value (path)
+        for (size_t i = 0; i < value.size(); ++i)
+        {
+            if ((value[i] == L';' || value[i] == L'#') && (i == 0 || iswspace(value[i - 1])))
+            {
+                value.erase(i);
+                break;
+            }
+        }
         while (!value.empty() && iswspace(value.back()))
             value.pop_back();
         return value;
