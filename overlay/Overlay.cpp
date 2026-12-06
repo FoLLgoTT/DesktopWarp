@@ -309,7 +309,11 @@ bool Overlay::Init(const OutputInfo& output, bool allowHdr, std::wstring& error)
     if (FAILED(hr))
     {
         error = L"Desktop Duplication not possible: " + HrText(hr);
-        if (hr == E_ACCESSDENIED)
+        if (GetSystemMetrics(SM_REMOTESESSION))
+            error += L" - Remote Desktop session: there is no Desktop Duplication over RDP. Start it at the PC itself, or "
+                     L"move the session to the local screen (as administrator in the RDP session: "
+                     L"tscon <session id> /dest:console).";
+        else if (hr == E_ACCESSDENIED)
             error += L" - lock screen/UAC active?";
         else if (hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE)
             error += L" - too many capture programs running?";
