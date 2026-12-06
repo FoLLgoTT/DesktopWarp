@@ -4,6 +4,7 @@
 #include "Calibration.h"
 #include "Canvas.h"
 #include "Config.h"
+#include "CubeLut.h"
 #include "CursorHider.h"
 #include "Log.h"
 #include "Overlay.h"
@@ -16,6 +17,7 @@
 #include <atomic>
 #include <cmath>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <thread>
 
@@ -31,6 +33,7 @@ namespace
     {
         IDM_TOGGLE = 100,
         IDM_TESTPATTERN,
+        IDM_LUT,
         IDM_CALIBRATE,
         IDM_RELOAD,
         IDM_EDIT,
@@ -122,7 +125,7 @@ namespace
         void DestroyOverlay();
         void UpdateCanvas();
         void UpdateHdrStatus();
-        void UpdateAnamorphicPause(double anamorphicFactor);
+        void UpdateProcessPauses(double anamorphicFactor);
         void LogError(const std::wstring& error);
         void Idle(DWORD ms);
 
@@ -156,6 +159,38 @@ namespace
         std::wstring m_hdrInfo;   // shown in the tray tip and the calibration display
         std::wstring m_anamorphicPausedBy;
         ULONGLONG m_nextProcessCheck = 0;
+        struct LutLoadResult
+        {
+            std::wstring path;                        // the file that was read
+            std::shared_ptr<const Lut3D> lut;         // null = failed (error)
+            std::wstring error;
+        };
+        struct LutSlot
+        {
+            const wchar_t* key;                       // INI key: lutSdr, lutHdr
+            const wchar_t* mode;                      // SDR, HDR
+            std::wstring path;                        // absolute; empty = none
+            std::shared_ptr<const Lut3D> lut;         // loaded LUT, null = none or not loadable
+            std::wstring loadedPath;                  // file of lut
+            std::filesystem::file_time_type time{};   // of the loaded file, to reload it when it changes
+            ULONGLONG reloadAt = 0;                   // file changed: reload at this time, 0 = none
+            int retries = 0;                          // failed reloads of the applied file, retried a few times
+            std::future<LutLoadResult> pending;       // parsed on a worker thread (large LUTs take up to a second)
+            std::wstring info;                        // for the calibration display, empty = none configured
+        };
+        LutSlot m_luts[2] = { { L"lutSdr", L"SDR" }, { L"lutHdr", L"HDR" } };  // applied in SDR / HDR output
+        void LoadLut(LutSlot& slot);                  // starts reading slot.path in the background
+        void FinishLutLoads(bool wait);               // applies the LUTs read in the background
+        void PublishLutState();                       // LUT of the current output mode -> m_state
+        int m_lutModeShown = -2;                      // output mode last logged for the LUT (LutIndex), -2 = none yet
+        bool m_lutUploadFailed = false;               // the LUT of the current mode could not be uploaded to the GPU
+        bool AnyLut() const { return m_luts[0].lut || m_luts[1].lut; }
+        // 0 = SDR, 1 = HDR, -1 = none: HDR display captured tone mapped to 8 bit (neither LUT fits that signal)
+        int LutIndex() const { return m_overlay ? m_overlay->LutIndex() : 0; }
+        LutSlot* CurrentLut() { const int i = LutIndex(); return i >= 0 ? &m_luts[i] : nullptr; }
+        std::vector<std::wstring> m_lutOffProcesses;
+        std::wstring m_lutPausedBy;
+        bool m_shownLutOn = true;                     // last "LUT on" state shown in the log
 
         HWND m_control = nullptr;
         UINT m_taskbarCreated = 0;
@@ -305,6 +340,18 @@ namespace
         m_displaySpec = display;
         m_configTime = WriteTime(path);
         m_anamorphicOffProcesses = config.settings.anamorphicOffProcesses;
+        m_lutOffProcesses = config.settings.lutOffProcesses;
+        for (LutSlot& slot : m_luts)
+        {
+            const std::wstring& lutPath = &slot == &m_luts[0] ? config.settings.lutSdr : config.settings.lutHdr;
+            if (initial || lutPath != slot.path)
+            {
+                slot.path = lutPath;
+                LoadLut(slot);
+            }
+        }
+        if (initial)
+            FinishLutLoads(true);  // nothing is shown yet: start with the LUTs applied
         if (!initial && config.settings.hdr != m_allowHdr)
             m_rebuild = true;  // the capture format is chosen when the overlay is created
         m_allowHdr = config.settings.hdr;
@@ -345,9 +392,119 @@ namespace
         return true;
     }
 
+    void App::LoadLut(LutSlot& slot)
+    {
+        if (slot.pending.valid() && slot.pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+        {
+            // still reading the previous file: replacing the future would wait for it (blocking the render loop)
+            slot.reloadAt = GetTickCount64() + 100;
+            return;
+        }
+        slot.reloadAt = 0;
+        slot.time = slot.path.empty() ? std::filesystem::file_time_type{} : WriteTime(slot.path);
+        if (slot.path.empty())
+        {
+            slot.pending = {};
+            slot.info.clear();
+            slot.loadedPath.clear();
+            slot.retries = 0;
+            if (slot.lut)
+                Log(std::wstring(slot.mode) + L" 3D LUT removed.");
+            slot.lut = nullptr;
+            m_nextProcessCheck = 0;  // lutOffProcesses only count while a LUT is loaded
+            PublishLutState();
+            return;
+        }
+        // the applied LUT stays until the new one is read
+        slot.pending = std::async(std::launch::async, [path = slot.path] {
+            LutLoadResult result{ path };
+            auto lut = std::make_shared<Lut3D>();
+            if (LoadCubeLut(path, *lut, result.error))
+                result.lut = std::move(lut);
+            return result;
+        });
+    }
+
+    void App::FinishLutLoads(bool wait)
+    {
+        for (LutSlot& slot : m_luts)
+        {
+            if (!slot.pending.valid() || (!wait && slot.pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready))
+                continue;
+            LutLoadResult result = slot.pending.get();
+            if (result.path != slot.path)
+                continue;  // the INI names another file meanwhile (its load is due, see LoadLut)
+            const std::wstring name = std::wstring(slot.mode) + L" 3D LUT";
+            if (result.lut)
+            {
+                const std::wstring size = std::to_wstring(result.lut->size);
+                slot.info = std::filesystem::path(slot.path).filename().wstring() + L" (" + size + L"x" + size + L"x" + size + L")";
+                Log(name + L" loaded: " + slot.path + L" (" + size + L"x" + size + L"x" + size +
+                    (result.lut->title.empty() ? std::wstring() : L", \"" + result.lut->title + L"\"") + L")");
+                slot.lut = std::move(result.lut);
+                slot.loadedPath = slot.path;
+                slot.retries = 0;
+            }
+            else if (slot.lut && slot.loadedPath == slot.path)
+            {
+                // The file was changed and cannot be read now, e.g. still being written by the calibration software
+                // (in several steps): keep the working LUT and try again, also without a further change.
+                Log(name + L" could not be reloaded, the previous one stays applied: " + result.error);
+                if (slot.retries < 3)
+                {
+                    ++slot.retries;
+                    slot.reloadAt = GetTickCount64() + 1000;
+                }
+            }
+            else
+            {
+                Log(name + L" not applied: " + result.error);
+                slot.info = L"could not be loaded (see log)";
+                slot.lut = nullptr;
+                slot.loadedPath.clear();
+            }
+            m_nextProcessCheck = 0;  // lutOffProcesses only count while a LUT is loaded
+            PublishLutState();
+        }
+    }
+
+    void App::PublishLutState()
+    {
+        const LutSlot* slot = CurrentLut();
+        std::lock_guard lock(m_state.mutex);
+        if (!slot)
+        {
+            m_state.lutInfo = AnyLut() ? L"none: HDR display captured tone mapped to 8 bit (lutSdr is for SDR displays, "
+                                         L"lutHdr needs the HDR capture, hdr=auto)"
+                                       : std::wstring();
+            m_state.lutLoaded = false;
+        }
+        else if (slot->lut && m_lutUploadFailed)
+        {
+            m_state.lutInfo = slot->info + L", " + slot->mode + L": could not be uploaded to the GPU (see log)";
+            m_state.lutLoaded = false;
+        }
+        else
+        {
+            // the other mode's LUT is mentioned so that it is clear why nothing is applied
+            const LutSlot& other = slot == &m_luts[0] ? m_luts[1] : m_luts[0];
+            m_state.lutInfo = !slot->info.empty() ? slot->info + L", " + slot->mode
+                              : other.lut       ? L"none for " + std::wstring(slot->mode) + L" (" + other.key + L" is for " + other.mode + L")"
+                                                : std::wstring();
+            m_state.lutLoaded = slot->lut != nullptr;
+        }
+        ++m_state.version;
+    }
+
     void App::CheckConfigChanged()
     {
         const ULONGLONG now = GetTickCount64();
+        FinishLutLoads(false);
+        for (LutSlot& slot : m_luts)
+        {
+            if (slot.reloadAt != 0 && now >= slot.reloadAt)
+                LoadLut(slot);  // written again by the calibration software (read in the background)
+        }
         if (m_reloadAt != 0 && now >= m_reloadAt)
         {
             m_reloadAt = 0;
@@ -362,6 +519,11 @@ namespace
         const auto time = WriteTime(m_options.configPath);
         if (m_reloadAt == 0 && time != std::filesystem::file_time_type{} && time != m_configTime)
             m_reloadAt = now + 50;  // let the editor finish writing, without blocking the render loop
+        for (LutSlot& slot : m_luts)
+        {
+            if (!slot.path.empty() && slot.reloadAt == 0 && WriteTime(slot.path) != slot.time)
+                slot.reloadAt = now + 300;
+        }
     }
 
     bool App::CreateOverlay()
@@ -421,12 +583,23 @@ namespace
             return;
         m_hdrInfo = info;
         Log(L"HDR: " + info + (m_overlay->Hdr() ? L", used for the mouse pointer and the test pattern." : L"."));
+        if (LutIndex() != m_lutModeShown && AnyLut())  // once per mode, not on every SDR white change
+        {
+            m_lutModeShown = LutIndex();
+            const LutSlot* lut = CurrentLut();
+            Log(!lut       ? std::wstring(L"No 3D LUT applied: HDR display captured tone mapped to 8 bit (lutHdr needs hdr=auto).")
+                : lut->lut ? L"Applying the " + std::wstring(lut->mode) + L" 3D LUT (" + lut->key + L")."
+                           : L"No 3D LUT for " + std::wstring(lut->mode) + L" (" + lut->key + L"): none applied.");
+        }
         m_status = L"active on " + m_overlay->Output().deviceName + L", " + tip;
         UpdateTrayTip();
-        std::lock_guard lock(m_state.mutex);
-        m_state.hdrInfo = info;
-        m_state.display = m_overlay->Output().deviceName;
-        ++m_state.version;
+        {
+            std::lock_guard lock(m_state.mutex);
+            m_state.hdrInfo = info;
+            m_state.display = m_overlay->Output().deviceName;
+            ++m_state.version;
+        }
+        PublishLutState();
     }
 
     void App::UpdateCanvas()
@@ -480,7 +653,7 @@ namespace
         ++m_state.version;
     }
 
-    void App::UpdateAnamorphicPause(double anamorphicFactor)
+    void App::UpdateProcessPauses(double anamorphicFactor)
     {
         // Polled once per second; the snapshot of all processes takes well below a millisecond.
         const ULONGLONG now = GetTickCount64();
@@ -488,15 +661,20 @@ namespace
             return;
         m_nextProcessCheck = now + 1000;
 
-        const std::wstring running = anamorphicFactor != 1.0 ? FindRunningProcess(m_anamorphicOffProcesses) : std::wstring();
-        if (running == m_anamorphicPausedBy)
+        const std::wstring anamorphic = anamorphicFactor != 1.0 ? FindRunningProcess(m_anamorphicOffProcesses) : std::wstring();
+        const std::wstring lut = AnyLut() ? FindRunningProcess(m_lutOffProcesses) : std::wstring();
+        if (anamorphic == m_anamorphicPausedBy && lut == m_lutPausedBy)
             return;
-        if (anamorphicFactor != 1.0)
-            Log(running.empty() ? L"Anamorphic correction on (" + m_anamorphicPausedBy + L" has exited)."
-                                : L"Anamorphic correction off while " + running + L" is running.");
-        m_anamorphicPausedBy = running;
+        if (anamorphic != m_anamorphicPausedBy && anamorphicFactor != 1.0)
+            Log(anamorphic.empty() ? L"Anamorphic correction on (" + m_anamorphicPausedBy + L" has exited)."
+                                   : L"Anamorphic correction off while " + anamorphic + L" is running.");
+        if (lut != m_lutPausedBy && AnyLut())
+            Log(lut.empty() ? L"3D LUT on (" + m_lutPausedBy + L" has exited)." : L"3D LUT off while " + lut + L" is running.");
+        m_anamorphicPausedBy = anamorphic;
+        m_lutPausedBy = lut;
         std::lock_guard lock(m_state.mutex);
-        m_state.anamorphicPausedBy = running;
+        m_state.anamorphicPausedBy = anamorphic;
+        m_state.lutPausedBy = lut;
         ++m_state.version;
     }
 
@@ -504,6 +682,11 @@ namespace
     {
         m_cursorHider.SetHidden(false);
         m_overlay.reset();
+        if (m_lutUploadFailed)
+        {
+            m_lutUploadFailed = false;  // the next overlay uploads the LUTs again
+            PublishLutState();
+        }
         {
             std::lock_guard lock(m_state.mutex);
             m_state.overlayActive = false;
@@ -572,24 +755,37 @@ namespace
         if (m_menuThread.joinable())
             m_menuThread.join();
 
-        bool enabled, testPattern;
+        bool enabled, testPattern, lutOn;
         {
             std::lock_guard lock(m_state.mutex);
             enabled = m_state.enabled;
             testPattern = m_state.testPattern != kPatternOff;
+            lutOn = m_state.lutOn;
         }
         const bool calibrating = m_calibration != nullptr;
         const bool autostart = IsAutostartEnabled();
+        const LutSlot* currentLut = CurrentLut();
+        const bool lutLoaded = currentLut && currentLut->lut && !m_lutUploadFailed;
+        std::wstring lutLabel = currentLut ? L"3D LUT " + std::wstring(currentLut->mode) : std::wstring(L"3D LUT");
+        if (!currentLut)
+            lutLabel += L" (none for an HDR display in 8 bit)";
+        else if (!currentLut->lut)
+            lutLabel += currentLut->path.empty() ? L" (none configured)" : L" (could not be loaded)";
+        else if (m_lutUploadFailed)
+            lutLabel += L" (could not be uploaded to the GPU)";
+        else if (!m_lutPausedBy.empty())
+            lutLabel += L" (paused: " + m_lutPausedBy + L")";
         POINT pt;
         GetCursorPos(&pt);
 
         m_menuOpen = true;
-        m_menuThread = std::thread([this, enabled, testPattern, calibrating, autostart, pt] {
+        m_menuThread = std::thread([this, enabled, testPattern, lutOn, lutLoaded, lutLabel, calibrating, autostart, pt] {
             const HWND owner = CreateWindowExW(WS_EX_TOOLWINDOW, kMenuClass, L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr,
                                                GetModuleHandleW(nullptr), nullptr);
             HMENU menu = CreatePopupMenu();
             AppendMenuW(menu, MF_STRING | (enabled ? MF_CHECKED : 0), IDM_TOGGLE, L"Warp enabled\tCtrl+Alt+Shift+W");
             AppendMenuW(menu, MF_STRING | (testPattern ? MF_CHECKED : 0), IDM_TESTPATTERN, L"Test pattern\tCtrl+Alt+Shift+T");
+            AppendMenuW(menu, MF_STRING | (lutLoaded && lutOn ? MF_CHECKED : 0) | (lutLoaded ? 0 : MF_GRAYED), IDM_LUT, lutLabel.c_str());
             AppendMenuW(menu, MF_STRING | (calibrating ? MF_GRAYED : 0), IDM_CALIBRATE, L"Calibrate...\tCtrl+Alt+Shift+K");
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(menu, MF_STRING, IDM_RELOAD, L"Reload configuration");
@@ -637,6 +833,14 @@ namespace
         case IDM_TESTPATTERN:
             ToggleTestPattern(false);
             break;
+        case IDM_LUT:
+        {
+            // the main loop logs it and applies it to the overlay
+            std::lock_guard lock(m_state.mutex);
+            m_state.lutOn = !m_state.lutOn;
+            ++m_state.version;
+            break;
+        }
         case IDM_CALIBRATE:
             StartCalibration();
             break;
@@ -838,8 +1042,10 @@ namespace
             bool linearLight;
             int filter;
             bool antiRinging;
+            bool lutOn;
             {
                 std::lock_guard lock(m_state.mutex);
+                lutOn = m_state.lutOn;
                 params = m_state.params;
                 enabled = m_state.enabled;
                 view.testPattern = m_state.testPattern;
@@ -858,7 +1064,13 @@ namespace
                 Log(enabled ? L"Warp on." : L"Warp off.");
                 UpdateTrayTip();
             }
-            UpdateAnamorphicPause(params.anamorphicFactor);
+            if (lutOn != m_shownLutOn)
+            {
+                m_shownLutOn = lutOn;
+                if (AnyLut())
+                    Log(lutOn ? L"3D LUT switched on." : L"3D LUT switched off.");
+            }
+            UpdateProcessPauses(params.anamorphicFactor);
             if (!m_anamorphicPausedBy.empty())
                 params.anamorphicFactor = 1.0;
 
@@ -902,6 +1114,12 @@ namespace
             const FilterInfo& filterInfo = GetFilterTable()[static_cast<size_t>(std::clamp(filter, 0, static_cast<int>(GetFilterTable().size()) - 1))];
             m_overlay->SetFilter(static_cast<float>(filterInfo.b), static_cast<float>(filterInfo.c), filterInfo.lanczos);
             m_overlay->SetAntiRinging(antiRinging);
+            m_overlay->SetLuts(m_luts[0].lut, m_luts[1].lut, lutOn && m_lutPausedBy.empty());
+            if (m_overlay->LutUploadFailed() != m_lutUploadFailed)
+            {
+                m_lutUploadFailed = m_overlay->LutUploadFailed();
+                PublishLutState();
+            }
             m_overlay->SetOsd(osd, osdPosition);
             if (m_calibration)
             {

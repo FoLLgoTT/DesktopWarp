@@ -4,6 +4,7 @@
 #include "../overlay/WarpShader.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -455,7 +456,8 @@ namespace
         return view;
     }
 
-    std::vector<uint8_t> Render8(Gpu& gpu, ID3D11ShaderResourceView* source, const WarpConstants& constants)
+    std::vector<uint8_t> Render8(Gpu& gpu, ID3D11ShaderResourceView* source, const WarpConstants& constants,
+                                 ID3D11ShaderResourceView* lut = nullptr)
     {
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width = kWidth;
@@ -475,7 +477,7 @@ namespace
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         if (FAILED(gpu.device->CreateTexture2D(&desc, nullptr, &staging)))
             return result;
-        gpu.pass.Draw(gpu.context.Get(), rtv.Get(), kWidth, kHeight, source, nullptr, nullptr, constants);
+        gpu.pass.Draw(gpu.context.Get(), rtv.Get(), kWidth, kHeight, source, nullptr, nullptr, constants, nullptr, lut);
         gpu.context->CopyResource(staging.Get(), target.Get());
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (SUCCEEDED(gpu.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
@@ -749,6 +751,265 @@ namespace
                     blackLow, blackHigh, ok ? "ok" : "FAILED");
         return ok ? 0 : 1;
     }
+
+    Lut3D MakeLut(int size, std::array<float, 3> (*function)(float r, float g, float b))
+    {
+        Lut3D lut;
+        lut.size = size;
+        for (int b = 0; b < size; ++b)
+            for (int g = 0; g < size; ++g)
+                for (int r = 0; r < size; ++r)
+                {
+                    const auto v = function(r / (size - 1.0f), g / (size - 1.0f), b / (size - 1.0f));
+                    lut.rgb.insert(lut.rgb.end(), v.begin(), v.end());
+                }
+        return lut;
+    }
+
+    // 3D LUT: (1) a nonlinear, channel mixing LUT gives the same result as the CPU reference (tetrahedral) for colors
+    // spread over the whole cube, also between the grid points. (2) An identity LUT leaves the 8-bit image unchanged,
+    // with linear light and dithering (which is active with a LUT). (3) Off: the LUT texture is ignored.
+    int LutTest(Gpu& gpu)
+    {
+        int failures = 0;
+        const Lut3D lut = MakeLut(5, [](float r, float g, float b) {
+            return std::array<float, 3>{ g * g, 0.5f * b + 0.3f * r, std::sqrt(r) * 0.9f + 0.05f };
+        });
+        ComPtr<ID3D11ShaderResourceView> lutView;
+        std::wstring error;
+        if (!CreateLutTexture(gpu.device.Get(), lut, lutView, error))
+        {
+            std::printf("LUT texture: %ls\n", error.c_str());
+            return 1;
+        }
+
+        std::vector<float> texels(kWidth * kHeight * 4);
+        for (unsigned y = 0; y < kHeight; ++y)
+        {
+            for (unsigned x = 0; x < kWidth; ++x)
+            {
+                float* t = &texels[(y * kWidth + x) * 4];
+                t[0] = (x + 0.5f) / kWidth;
+                t[1] = (y + 0.5f) / kHeight;
+                t[2] = static_cast<float>((x * 7 + y * 3) % 31) / 30.0f;
+                t[3] = 1.0f;
+            }
+        }
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = kWidth;
+        desc.Height = kHeight;
+        desc.MipLevels = desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_IMMUTABLE;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const D3D11_SUBRESOURCE_DATA init{ texels.data(), kWidth * 16, 0 };
+        ComPtr<ID3D11Texture2D> tex;
+        ComPtr<ID3D11ShaderResourceView> view;
+        if (FAILED(gpu.device->CreateTexture2D(&desc, &init, &tex)) || FAILED(gpu.device->CreateShaderResourceView(tex.Get(), nullptr, &view)))
+            return 1;
+
+        auto render = [&](const WarpConstants& c) {
+            gpu.pass.Draw(gpu.context.Get(), gpu.rtv.Get(), kWidth, kHeight, view.Get(), nullptr, nullptr, c, nullptr, lutView.Get());
+            gpu.context->CopyResource(gpu.staging.Get(), gpu.target.Get());
+            std::vector<float> result(kWidth * kHeight * 4);
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (SUCCEEDED(gpu.context->Map(gpu.staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+            {
+                for (unsigned y = 0; y < kHeight; ++y)
+                    std::memcpy(&result[y * kWidth * 4], static_cast<const char*>(mapped.pData) + y * mapped.RowPitch, kWidth * 16);
+                gpu.context->Unmap(gpu.staging.Get(), 0);
+            }
+            return result;
+        };
+
+        WarpConstants c = MakeWarpConstants(WarpParams{}, kWidth, kHeight);
+        SetLut(c, lut.size);
+        const auto image = render(c);
+        float maxError = 0.0f;
+        for (unsigned i = 0; i < kWidth * kHeight; ++i)
+        {
+            const auto expected = ApplyLut3D(lut, texels[i * 4], texels[i * 4 + 1], texels[i * 4 + 2]);
+            for (int k = 0; k < 3; ++k)
+                maxError = std::max(maxError, std::abs(image[i * 4 + k] - expected[k]));
+        }
+        if (maxError > 1e-4f)
+            ++failures;
+
+        SetLut(c, 0);
+        const auto off = render(c);
+        if (std::abs(off[0] - texels[0]) > 1e-5f || std::abs(off[2] - texels[2]) > 1e-5f)
+            ++failures;
+
+        const Lut3D identity = MakeLut(17, [](float r, float g, float b) { return std::array<float, 3>{ r, g, b }; });
+        ComPtr<ID3D11ShaderResourceView> identityView;
+        if (!CreateLutTexture(gpu.device.Get(), identity, identityView, error))
+            return failures + 1;
+        std::vector<uint8_t> pattern(kWidth * kHeight * 4);
+        for (unsigned i = 0; i < kWidth * kHeight; ++i)
+        {
+            pattern[i * 4 + 0] = static_cast<uint8_t>(i * 7);
+            pattern[i * 4 + 1] = static_cast<uint8_t>(i * 13 + 5);
+            pattern[i * 4 + 2] = static_cast<uint8_t>(i / kWidth * 3 + i % kWidth);
+            pattern[i * 4 + 3] = 255;
+        }
+        WarpConstants k = MakeWarpConstants(WarpParams{}, kWidth, kHeight);
+        k.linearLight = 1.0f;
+        k.dither = 1.0f;
+        SetLut(k, identity.size);
+        const auto roundTrip = Render8(gpu, MakeSource8(gpu, pattern, true).Get(), k, identityView.Get());
+        int changed = 0;
+        for (size_t i = 0; i < pattern.size(); i += 4)
+            changed += (roundTrip[i] != pattern[i] || roundTrip[i + 1] != pattern[i + 1] || roundTrip[i + 2] != pattern[i + 2]) ? 1 : 0;
+        if (changed != 0)
+            ++failures;
+        std::printf("3D LUT         max error %.6f, identity 8-bit changed %d px  -> %s\n", maxError, changed, failures == 0 ? "ok" : "FAILED");
+        return failures;
+    }
+
+    // CPU reference of the HDR LUT path: scRGB (BT.709, 1 = 80 nits) -> BT.2020 -> PQ -> LUT -> nits -> scRGB.
+    std::array<double, 3> ApplyHdrLutReference(const Lut3D& lut, const float* scRgb)
+    {
+        const double to2020[9] = { 0.627403896, 0.329283039, 0.043313065, 0.069097289, 0.919540395,
+                                   0.011362316, 0.016391439, 0.088013308, 0.895595253 };
+        const double to709[9] = { 1.660491002, -0.587641139, -0.072849863, -0.124550475, 1.132899898,
+                                  -0.008349423, -0.018150764, -0.100578898, 1.118729662 };
+        const double m1 = 0.1593017578125, m2 = 78.84375, c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
+        float pq[3];
+        for (int i = 0; i < 3; ++i)
+        {
+            const double linear = std::max(to2020[i * 3] * scRgb[0] + to2020[i * 3 + 1] * scRgb[1] + to2020[i * 3 + 2] * scRgb[2], 0.0);
+            const double y = std::pow(std::min(linear * 80.0 / 10000.0, 1.0), m1);
+            pq[i] = static_cast<float>(std::pow((c1 + c2 * y) / (1.0 + c3 * y), m2));
+        }
+        const auto mapped = ApplyLut3D(lut, pq[0], pq[1], pq[2]);
+        double nits[3];
+        for (int i = 0; i < 3; ++i)
+        {
+            const double p = std::pow(std::clamp(static_cast<double>(mapped[i]), 0.0, 1.0), 1.0 / m2);
+            nits[i] = 10000.0 * std::pow(std::max(p - c1, 0.0) / (c2 - c3 * p), 1.0 / m1);
+        }
+        std::array<double, 3> out{};
+        for (int i = 0; i < 3; ++i)
+            out[i] = (to709[i * 3] * nits[0] + to709[i * 3 + 1] * nits[1] + to709[i * 3 + 2] * nits[2]) / 80.0;
+        return out;
+    }
+
+    // scRGB -> BT.2020 PQ signal (0..1), what the display receives.
+    std::array<double, 3> ScRgbToPq(const double* scRgb)
+    {
+        const double to2020[9] = { 0.627403896, 0.329283039, 0.043313065, 0.069097289, 0.919540395,
+                                   0.011362316, 0.016391439, 0.088013308, 0.895595253 };
+        std::array<double, 3> pq{};
+        for (int i = 0; i < 3; ++i)
+        {
+            const double linear = std::max(to2020[i * 3] * scRgb[0] + to2020[i * 3 + 1] * scRgb[1] + to2020[i * 3 + 2] * scRgb[2], 0.0);
+            const double y = std::pow(std::min(linear * 80.0 / 10000.0, 1.0), 0.1593017578125);
+            pq[i] = std::pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
+        }
+        return pq;
+    }
+
+    // Largest channel difference of a pixel in 10-bit PQ code values (the signal the display gets in HDR).
+    double PixelError(const float* actual, const double* expected)
+    {
+        const double a[3] = { actual[0], actual[1], actual[2] };
+        const auto pa = ScRgbToPq(a), pe = ScRgbToPq(expected);
+        double error = 0.0;
+        for (int k = 0; k < 3; ++k)
+            error = std::max(error, std::abs(pa[k] - pe[k]) * 1023.0);
+        return error;
+    }
+
+    // HDR LUT (BT.2020 PQ): (1) an identity LUT keeps the scRGB values (PQ round trip), from black to 1600 nits;
+    // (2) a LUT that changes the colors matches the CPU reference; (3) a LUT that maps to a color outside BT.709 gives
+    // negative scRGB (wide gamut kept, not clamped).
+    int HdrLutTest(Gpu& gpu)
+    {
+        std::vector<float> texels(kWidth * kHeight * 4);
+        for (unsigned y = 0; y < kHeight; ++y)
+        {
+            for (unsigned x = 0; x < kWidth; ++x)
+            {
+                float* t = &texels[(y * kWidth + x) * 4];
+                t[0] = 20.0f * x / (kWidth - 1) * x / (kWidth - 1);  // 0..20 = 0..1600 nits, denser near black
+                t[1] = 8.0f * y / (kHeight - 1);
+                t[2] = static_cast<float>((x * 7 + y * 3) % 31) / 30.0f * 3.0f;
+                t[3] = 1.0f;
+            }
+        }
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = kWidth;
+        desc.Height = kHeight;
+        desc.MipLevels = desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_IMMUTABLE;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const D3D11_SUBRESOURCE_DATA init{ texels.data(), kWidth * 16, 0 };
+        ComPtr<ID3D11Texture2D> tex;
+        ComPtr<ID3D11ShaderResourceView> view;
+        if (FAILED(gpu.device->CreateTexture2D(&desc, &init, &tex)) || FAILED(gpu.device->CreateShaderResourceView(tex.Get(), nullptr, &view)))
+            return 1;
+
+        auto render = [&](const Lut3D* lut) {
+            ComPtr<ID3D11ShaderResourceView> lutView;
+            std::wstring error;
+            if (lut && !CreateLutTexture(gpu.device.Get(), *lut, lutView, error))
+                return std::vector<float>();
+            WarpConstants c = MakeWarpConstants(WarpParams{}, kWidth, kHeight);
+            c.hdr = 1.0f;
+            c.sdrWhite = 2.5f;
+            SetLut(c, lut ? lut->size : 0);
+            gpu.pass.Draw(gpu.context.Get(), gpu.rtv.Get(), kWidth, kHeight, view.Get(), nullptr, nullptr, c, nullptr, lutView.Get());
+            gpu.context->CopyResource(gpu.staging.Get(), gpu.target.Get());
+            std::vector<float> image(kWidth * kHeight * 4);
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (FAILED(gpu.context->Map(gpu.staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+                return std::vector<float>();
+            for (unsigned y = 0; y < kHeight; ++y)
+                std::memcpy(&image[y * kWidth * 4], static_cast<const char*>(mapped.pData) + y * mapped.RowPitch, kWidth * 16);
+            gpu.context->Unmap(gpu.staging.Get(), 0);
+            return image;
+        };
+        // The input of the LUT is the image without it: the warp filter itself leaves tiny values (~1e-6) next to
+        // bright texels, which matter near black in PQ.
+        const auto plain = render(nullptr);
+        auto lutError = [&](const Lut3D& lut, bool againstInput) {
+            const auto image = render(&lut);
+            if (image.empty() || plain.empty())
+                return 1e9;
+            double maxError = 0.0;
+            for (unsigned i = 0; i < kWidth * kHeight; ++i)
+            {
+                const double input[3] = { plain[i * 4], plain[i * 4 + 1], plain[i * 4 + 2] };
+                const auto expected = againstInput ? std::array<double, 3>{ input[0], input[1], input[2] } : ApplyHdrLutReference(lut, &plain[i * 4]);
+                maxError = std::max(maxError, PixelError(&image[i * 4], expected.data()));
+            }
+            return maxError;
+        };
+
+        int failures = 0;
+        const Lut3D identity = MakeLut(33, [](float r, float g, float b) { return std::array<float, 3>{ r, g, b }; });
+        const double roundTrip = lutError(identity, true);
+        const double identityError = lutError(identity, false);
+        const double mappedError = lutError(MakeLut(17, [](float r, float g, float b) {
+                                                return std::array<float, 3>{ 0.97f * r, std::min(g * 1.02f, 1.0f), 0.9f * b + 0.05f * r };
+                                            }), false);
+        // a tenth of a 10-bit step
+        if (roundTrip > 0.1 || identityError > 0.1 || mappedError > 0.1)
+            ++failures;
+
+        // pure BT.2020 green (PQ ~ 0.5) is outside BT.709: red and blue become negative in scRGB
+        const Lut3D green = MakeLut(2, [](float, float, float) { return std::array<float, 3>{ 0.0f, 0.5f, 0.0f }; });
+        const auto wide = render(&green);
+        if (wide.empty() || !(wide[0] < -0.01f && wide[1] > 1.0f && wide[2] < 0.0f))
+            ++failures;
+        std::printf("3D LUT HDR     round trip %.5f, identity %.5f, mapped %.5f (10-bit PQ steps), wide gamut %.3f %.3f %.3f  -> %s\n", roundTrip,
+                    identityError, mappedError, wide.empty() ? 0.0f : wide[0], wide.empty() ? 0.0f : wide[1], wide.empty() ? 0.0f : wide[2],
+                    failures == 0 ? "ok" : "FAILED");
+        return failures;
+    }
 }
 
 int main()
@@ -878,6 +1139,8 @@ int main()
     failures += LinearLightTest(gpu);
     failures += HdrClampTest(gpu);
     failures += DitherTest(gpu);
+    failures += LutTest(gpu);
+    failures += HdrLutTest(gpu);
     failures += AntiRingingTest(gpu, "sharp", 0.0, 1.0, false);
     failures += AntiRingingTest(gpu, "Catmull-Rom", 0.0, 0.5, false);
     failures += AntiRingingTest(gpu, "Lanczos 3", 0.0, 0.0, true);

@@ -44,6 +44,9 @@ cbuffer WarpConstants : register(b0)
     float gridSizeF;        // grid points per row and column (3..9)
     float filterRadius;     // 2 = cubic, 3 = Lanczos 3 (selects the shader variant on the CPU)
     float antiRinging;      // 1 = clamp the result to the nearest source texels (no overshoot at hard edges)
+    float lutEnabled;       // 1 = apply the 3D LUT (lutTex): SDR to the sRGB output, HDR in BT.2020 PQ (ApplyHdrLut)
+    float lutSize;          // grid points per axis of the LUT
+    float2 lutPad;
     // cubic filter weights as polynomials in the distance d (d^3, d^2, d, 1), see SetFilter in WarpShader.cpp
     float4 filterInner;     // 0 <= d <= 1
     float4 filterOuter;     // 1 < d < 2
@@ -56,6 +59,7 @@ Texture2D desktopTex : register(t0);
 Texture2D cursorColorTex : register(t1);   // cursor drawn over black
 Texture2D cursorFactorTex : register(t2);  // (cursor over white) - (cursor over black), signed
 Texture2D osdTex : register(t3);           // on-screen display, premultiplied alpha, same size as osdRect
+Texture3D lutTex : register(t4);           // 3D LUT, x = red, y = green, z = blue (lutSize^3 texels)
 SamplerState pointSampler : register(s0);
 
 struct VSOut
@@ -211,6 +215,68 @@ float3 Fetch(float2 coord)
         }
     }
     return col;
+}
+
+// 3D LUT with tetrahedral interpolation (same as ApplyLut3D in CubeLut.cpp). The texels are read with Load: the
+// hardware trilinear filter computes its weights with only about 8 bits, which shows as steps in gradients, and
+// trilinear bends the gray axis where tetrahedral only uses the gray entries. The cube cell is split into 6
+// tetrahedra along its diagonal; the walk from corner 000 to 111 goes along the axes in decreasing fraction.
+float3 ApplyLut(float3 c)
+{
+    float3 p = saturate(c) * (lutSize - 1.0);
+    float3 base = min(floor(p), lutSize - 2.0);
+    float3 f = p - base;
+    int3 b = int3(base);
+    int3 o1, o2;  // second and third corner
+    float3 w;     // fractions in decreasing order
+    if (f.r >= f.g)
+    {
+        if (f.g >= f.b)      { o1 = int3(1, 0, 0); o2 = int3(1, 1, 0); w = f.rgb; }
+        else if (f.r >= f.b) { o1 = int3(1, 0, 0); o2 = int3(1, 0, 1); w = f.rbg; }
+        else                 { o1 = int3(0, 0, 1); o2 = int3(1, 0, 1); w = f.brg; }
+    }
+    else
+    {
+        if (f.b > f.g)       { o1 = int3(0, 0, 1); o2 = int3(0, 1, 1); w = f.bgr; }
+        else if (f.b > f.r)  { o1 = int3(0, 1, 0); o2 = int3(0, 1, 1); w = f.gbr; }
+        else                 { o1 = int3(0, 1, 0); o2 = int3(1, 1, 0); w = f.grb; }
+    }
+    float3 c0 = lutTex.Load(int4(b, 0)).rgb;
+    float3 c1 = lutTex.Load(int4(b + o1, 0)).rgb;
+    float3 c2 = lutTex.Load(int4(b + o2, 0)).rgb;
+    float3 c3 = lutTex.Load(int4(b + 1, 0)).rgb;
+    return c0 + w.x * (c1 - c0) + w.y * (c2 - c1) + w.z * (c3 - c2);
+}
+
+// HDR LUT: input and output are BT.2020 primaries, SMPTE ST 2084 (PQ) encoded, as the signal sent to an HDR display
+// (the convention of dwm_lut, madVR, ColourSpace and Calman). scRGB is linear BT.709 with 1 = 80 nits.
+static const float3x3 kBt709ToBt2020 = { 0.627403896, 0.329283039, 0.043313065,
+                                         0.069097289, 0.919540395, 0.011362316,
+                                         0.016391439, 0.088013308, 0.895595253 };
+static const float3x3 kBt2020ToBt709 = { 1.660491002, -0.587641139, -0.072849863,
+                                        -0.124550475,  1.132899898, -0.008349423,
+                                        -0.018150764, -0.100578898,  1.118729662 };
+static const float kPqM1 = 0.1593017578125, kPqM2 = 78.84375;
+static const float kPqC1 = 0.8359375, kPqC2 = 18.8515625, kPqC3 = 18.6875;
+
+float3 PqEncode(float3 nits)
+{
+    float3 y = pow(saturate(nits / 10000.0), kPqM1);
+    return pow((kPqC1 + kPqC2 * y) / (1.0 + kPqC3 * y), kPqM2);
+}
+
+float3 PqDecode(float3 pq)
+{
+    float3 p = pow(saturate(pq), 1.0 / kPqM2);
+    return 10000.0 * pow(max(p - kPqC1, 0.0) / (kPqC2 - kPqC3 * p), 1.0 / kPqM1);
+}
+
+float3 ApplyHdrLut(float3 scRgb)
+{
+    // Colors outside BT.2020 (negative there) and above 10000 nits cannot be represented in the LUT's input.
+    float3 pq = PqEncode(max(mul(kBt709ToBt2020, scRgb), 0.0) * 80.0);
+    // Back to scRGB: colors outside BT.709 are negative, which is valid scRGB (wide gamut), not clamped.
+    return mul(kBt2020ToBt709, PqDecode(ApplyLut(pq)) / 80.0);
 }
 
 // Cubic filter of the Mitchell-Netravali family (B, C), as polynomials computed on the CPU. B = 0, C = 1 is cubic
@@ -480,14 +546,21 @@ float4 PSMain(VSOut input) : SV_Target
         // The filter overshoots at hard edges (without anti-ringing). Negative scRGB values are colors outside of
         // sRGB, not black: they would show as colored fringes.
         result = max(result, 0.0);
+        // display calibration, last (see the SDR branch): in the PQ signal domain of the display
+        [branch] if (lutEnabled > 0.5)
+            result = ApplyHdrLut(result);
     }
     else
     {
         [branch] if (linearLight > 0.5)
             result = LinearToSrgb(saturate(result));
-        // 8-bit output: where the brightness compensation scales the image, the rounding would show as steps in dark
-        // gradients. Noise below half a step breaks them up; exact values (e.g. black) are never changed.
-        [branch] if (dither > 0.5 && (edgeBrightnessX > 0.0 || edgeBrightnessY > 0.0))
+        // display calibration: maps the display-encoded values (what goes to the display) to corrected ones, so it
+        // comes last, after the warp, the brightness compensation and everything drawn into the image
+        [branch] if (lutEnabled > 0.5)
+            result = ApplyLut(result);
+        // 8-bit output: where the brightness compensation or the LUT change the values, the rounding would show as
+        // steps in dark gradients. Noise below half a step breaks them up; exact values (e.g. black) are never changed.
+        [branch] if (dither > 0.5 && (edgeBrightnessX > 0.0 || edgeBrightnessY > 0.0 || lutEnabled > 0.5))
         {
             float noise = frac(52.9829189 * frac(dot(input.pos.xy, float2(0.06711056, 0.00583715))));  // interleaved gradient noise
             result += (noise - 0.5) * (0.98 / 255.0);

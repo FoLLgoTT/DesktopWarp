@@ -132,6 +132,7 @@ bool Calibration::IsCalibrationKey(DWORD vk, bool ctrl) const
     case 'P':
     case 'G':
     case 'X':
+    case 'L':
     case 'Q':
     case VK_ESCAPE:
         return true;
@@ -422,6 +423,17 @@ void Calibration::HandleKey(DWORD vk, bool shift, bool ctrl)
             m_state.enabled = !m_state.enabled;
             ++m_state.version;
             break;
+        case 'L':
+            if (m_state.lutLoaded)
+            {
+                m_state.lutOn = !m_state.lutOn;
+                ++m_state.version;
+            }
+            else
+            {
+                m_message = m_state.lutInfo.empty() ? L"No 3D LUT configured (lutSdr, lutHdr in [Settings])." : L"3D LUT: " + m_state.lutInfo;
+            }
+            break;
         case 'S':
         {
             std::wstring error;
@@ -615,6 +627,18 @@ void Calibration::UpdateOsd()
         status += L"     Crosshair";
     if (m_state.params.anamorphicFactor != 1.0)
         status += L"     Anamorphic: " + (m_state.anamorphicPausedBy.empty() ? std::wstring(L"on") : L"off while " + m_state.anamorphicPausedBy + L" runs");
+    if (!m_state.lutInfo.empty())
+    {
+        status += L"     3D LUT: ";
+        if (!m_state.lutLoaded)
+            status += m_state.lutInfo;
+        else if (!m_state.lutOn)
+            status += L"OFF";
+        else if (!m_state.lutPausedBy.empty())
+            status += L"off while " + m_state.lutPausedBy + L" runs";
+        else
+            status += L"on (" + m_state.lutInfo + L")";
+    }
     add(Kind::Text, status);
     if (!m_message.empty())
         add(Kind::Text, m_message);
@@ -629,7 +653,7 @@ void Calibration::UpdateOsd()
         add(Kind::Hint, L"\x2191\x2193 select     \x2190\x2192 change (Shift fine, Ctrl coarse)     R reset     0 reset all     Ctrl+Z undo");
         add(Kind::Hint, L"G grid (free-form correction with the mouse)");
     }
-    add(Kind::Hint, L"T test pattern     X crosshair     W warp on/off     S save     P move panel     Esc close");
+    add(Kind::Hint, L"T test pattern     X crosshair     W warp on/off     L 3D LUT on/off     S save     P move panel     Esc close");
     m_state.osd = std::move(lines);
     m_state.osdPosition = m_position;
     m_state.gridMarkers = m_gridMode;

@@ -152,7 +152,9 @@ $smallFont = New-Object System.Drawing.Font 'Segoe UI', 26, ([System.Drawing.Fon
 $g.DrawString('DesktopWarp', $titleFont, $white, 540, 190)
 $g.DrawString("Warps the whole Windows desktop`nfor curved projection screens", $textFont, $light, 546, 300)
 $g.FillRectangle($accent, 550, 412, 80, 4)
-$g.DrawString("Geometry  $([char]0x00B7)  Grid correction  $([char]0x00B7)  Anamorphic lens  $([char]0x00B7)  HDR", $smallFont, $light, 546, 436)
+$dot = "  $([char]0x00B7)  "
+$g.DrawString("Geometry${dot}Grid correction${dot}Anamorphic lens", $smallFont, $light, 546, 436)
+$g.DrawString("HDR${dot}3D LUT color calibration", $smallFont, $light, 546, 476)
 
 $target = Join-Path $docs 'social-preview.png'
 $preview.Save($target, [System.Drawing.Imaging.ImageFormat]::Png)

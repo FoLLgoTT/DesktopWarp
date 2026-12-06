@@ -1,5 +1,6 @@
 #include "../src/WarpMath.h"
 #include "../src/Config.h"
+#include "../src/CubeLut.h"
 
 #include <Windows.h>
 
@@ -164,7 +165,63 @@ namespace
         Config empty;
         CHECK(LoadConfig(path, empty, error));
         CHECK(empty.settings.anamorphicOffProcesses.empty());    // empty value: never switch off
+        CHECK(empty.settings.lutOffProcesses.empty() && empty.settings.lutSdr.empty());
+
+        // LUT: relative to the INI, quotes removed; its own process list
+        WritePrivateProfileStringW(L"Settings", L"lutSdr", L"\"luts\\my display.cube\"   ; comment", path.c_str());
+        WritePrivateProfileStringW(L"Settings", L"lutOffProcesses", L"madvr, mpv", path.c_str());
+        Config lut;
+        CHECK(LoadConfig(path, lut, error));
+        CHECK(lut.settings.lutSdr == std::wstring(dir) + L"luts\\my display.cube");
+        CHECK(lut.settings.lutOffProcesses.size() == 2 && lut.settings.lutOffProcesses[1] == L"mpv.exe");
+        WritePrivateProfileStringW(L"Settings", L"lutSdr", L"C:\\cal\\x.cube", path.c_str());
+        WritePrivateProfileStringW(L"Settings", L"lutHdr", L"hdr.cube", path.c_str());
+        CHECK(LoadConfig(path, lut, error) && lut.settings.lutSdr == L"C:\\cal\\x.cube" &&
+              lut.settings.lutHdr == std::wstring(dir) + L"hdr.cube");
         DeleteFileW(path.c_str());
+    }
+
+    // .cube files: identity and a nonlinear LUT, errors; the interpolation hits the grid points exactly and is
+    // tetrahedral in between (on the gray axis only the gray entries count).
+    void CubeLutParsing()
+    {
+        Lut3D lut;
+        std::wstring error;
+        const std::string identity2 =
+            "\xEF\xBB\xBF# comment\r\nTITLE \"My display\"\r\nLUT_3D_SIZE 2\r\nDOMAIN_MIN 0 0 0\r\nDOMAIN_MAX 1.0 1 1\r\n"
+            "0 0 0\r\n1 0 0\r\n0 1 0\r\n1 1 0\r\n0 0 1\r\n1 0 1\r\n0 1 1\r\n1 1 1\r\n";
+        CHECK(ParseCubeLut(identity2, lut, error));
+        CHECK(lut.size == 2 && lut.rgb.size() == 24 && lut.title == L"My display");
+        const auto mid = ApplyLut3D(lut, 0.2f, 0.7f, 0.4f);
+        CHECK(Near(mid[0], 0.2, 1e-6) && Near(mid[1], 0.7, 1e-6) && Near(mid[2], 0.4, 1e-6));
+        const auto clamped = ApplyLut3D(lut, -1.0f, 2.0f, 0.5f);
+        CHECK(Near(clamped[0], 0.0, 1e-6) && Near(clamped[1], 1.0, 1e-6) && Near(clamped[2], 0.5, 1e-6));
+
+        // size 5, out = (g^2, b, r): exact on the grid points
+        std::string text = "LUT_3D_SIZE 5\n";
+        for (int b = 0; b < 5; ++b)
+            for (int g = 0; g < 5; ++g)
+                for (int r = 0; r < 5; ++r)
+                {
+                    char row[96];
+                    std::snprintf(row, sizeof(row), "%.6f %.6f %.6f\n", (g / 4.0) * (g / 4.0), b / 4.0, r / 4.0);
+                    text += row;
+                }
+        CHECK(ParseCubeLut(text, lut, error));
+        const auto grid = ApplyLut3D(lut, 0.75f, 0.5f, 0.25f);
+        CHECK(Near(grid[0], 0.25, 1e-6) && Near(grid[1], 0.25, 1e-6) && Near(grid[2], 0.75, 1e-6));
+        // between grid points: linear channels stay exact, g^2 follows the chord between g = 0.5 and 0.75 (not 0.36)
+        const auto between = ApplyLut3D(lut, 0.1f, 0.6f, 0.3f);
+        CHECK(Near(between[1], 0.3, 1e-6) && Near(between[2], 0.1, 1e-6) && Near(between[0], 0.375, 1e-5));
+
+        CHECK(!ParseCubeLut("LUT_1D_SIZE 4\n0 0 0\n", lut, error));
+        CHECK(!ParseCubeLut("0 0 0\n", lut, error));                                  // data before the size
+        CHECK(!ParseCubeLut("LUT_3D_SIZE 2\n0 0 0\n1 0 0\n", lut, error));            // too few entries
+        CHECK(!ParseCubeLut("LUT_3D_SIZE 1\n0 0 0\n", lut, error));                   // too small
+        CHECK(!ParseCubeLut("LUT_3D_SIZE 2\nDOMAIN_MAX 2 2 2\n", lut, error));        // other input range
+        CHECK(!ParseCubeLut("LUT_3D_SIZE 2\n0 0 x\n", lut, error));
+        CHECK(!ParseCubeLut(identity2 + "1 1 1\n", lut, error));                       // too many entries
+        CHECK(lut.size == 5);  // a failed parse leaves the LUT unchanged
     }
 
     // Values that would produce NaN in the formula (division by zero, pow(0, negative)) are rejected.
@@ -327,6 +384,7 @@ int main()
     LinearityBlends();
     AnamorphicSqueeze();
     ProcessList();
+    CubeLutParsing();
     ConfigRejectsInvalidValues();
     GridCorrection();
     GridResize();

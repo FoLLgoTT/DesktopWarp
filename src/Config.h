@@ -12,6 +12,12 @@ struct Settings
     // While one of these programs runs, anamorphicFactor is ignored (the player scales for the lens itself).
     // Executable names, case-insensitive; ".exe" is optional in the INI.
     std::vector<std::wstring> anamorphicOffProcesses = { L"mpc-hc64.exe", L"mpc-hc.exe", L"mpc-be64.exe", L"mpc-be.exe" };
+    // 3D LUT (.cube) for SDR, applied to the display-encoded output; empty = none. Relative to the INI.
+    std::wstring lutSdr;
+    // 3D LUT for HDR output: input and output BT.2020 primaries, SMPTE ST 2084 (PQ) encoded; empty = none.
+    std::wstring lutHdr;
+    // While one of these programs runs, the 3D LUT is not applied (e.g. a player that applies its own calibration).
+    std::vector<std::wstring> lutOffProcesses;
     bool hdr = true;           // hdr=auto: HDR desktops are captured and shown in HDR (scRGB); off = tone mapped 8 bit
     bool antiAliasing = true;  // widen the filter where the warp shrinks the image
     bool linearLight = true;   // SDR: filter in linear light instead of on the sRGB values
