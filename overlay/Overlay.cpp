@@ -140,6 +140,31 @@ namespace
     }
 
     // Renders the cursor with GDI over a black and over a white background into 32 bpp DIBs.
+    bool GetCursorGeometry(HCURSOR cursor, int& width, int& height, POINT& hotspot)
+    {
+        ICONINFO info{};
+        if (!GetIconInfo(cursor, &info))
+            return false;
+        BITMAP bm{};
+        width = height = 0;
+        if (info.hbmColor && GetObjectW(info.hbmColor, sizeof(bm), &bm))
+        {
+            width = bm.bmWidth;
+            height = bm.bmHeight;
+        }
+        else if (info.hbmMask && GetObjectW(info.hbmMask, sizeof(bm), &bm))
+        {
+            width = bm.bmWidth;
+            height = bm.bmHeight / 2;  // AND mask on top of XOR mask
+        }
+        hotspot = { static_cast<LONG>(info.xHotspot), static_cast<LONG>(info.yHotspot) };
+        if (info.hbmColor)
+            DeleteObject(info.hbmColor);
+        if (info.hbmMask)
+            DeleteObject(info.hbmMask);
+        return true;
+    }
+
     bool RenderCursorBitmaps(HCURSOR cursor, int width, int height, std::vector<uint8_t>& overBlack, std::vector<uint8_t>& overWhite)
     {
         BITMAPINFO bi{};
@@ -557,31 +582,36 @@ const Overlay::CursorImage* Overlay::GetCursorImage(HCURSOR cursor)
         return it->second.color ? &it->second : nullptr;
 
     CursorImage& image = m_cursorCache[cursor];  // failed shapes are cached as empty entries
-
-    ICONINFO info{};
-    if (!GetIconInfo(cursor, &info))
+    if (!GetCursorGeometry(cursor, image.width, image.height, image.hotspot))
         return nullptr;
-    BITMAP bm{};
-    if (info.hbmColor && GetObjectW(info.hbmColor, sizeof(bm), &bm))
+
+    // Cursors keep the size of the scaling at sign-in (system DPI) until the next sign-in, Windows itself draws them
+    // for the current scaling of the monitor (e.g. after switching between Remote Desktop and the local screen).
+    // Copy them in that size: cursors from resources (the system cursors) are reloaded in the nearest size of the
+    // resource, others are stretched. The hotspot is scaled with them.
+    HCURSOR scaled = nullptr;
+    const UINT systemDpi = GetDpiForSystem();
+    const UINT dpi = m_hwnd ? GetDpiForWindow(m_hwnd) : 0;
+    if (dpi != 0 && systemDpi != 0 && dpi != systemDpi)
     {
-        image.width = bm.bmWidth;
-        image.height = bm.bmHeight;
+        const int w = MulDiv(image.width, static_cast<int>(dpi), static_cast<int>(systemDpi));
+        const int h = MulDiv(image.height, static_cast<int>(dpi), static_cast<int>(systemDpi));
+        scaled = static_cast<HCURSOR>(CopyImage(cursor, IMAGE_CURSOR, w, h, LR_COPYFROMRESOURCE));
+        if (scaled && !GetCursorGeometry(scaled, image.width, image.height, image.hotspot))
+        {
+            DestroyCursor(scaled);
+            return nullptr;
+        }
     }
-    else if (info.hbmMask && GetObjectW(info.hbmMask, sizeof(bm), &bm))
-    {
-        image.width = bm.bmWidth;
-        image.height = bm.bmHeight / 2;  // AND mask on top of XOR mask
-    }
-    image.hotspot = { static_cast<LONG>(info.xHotspot), static_cast<LONG>(info.yHotspot) };
-    if (info.hbmColor)
-        DeleteObject(info.hbmColor);
-    if (info.hbmMask)
-        DeleteObject(info.hbmMask);
+    const HCURSOR source = scaled ? scaled : cursor;
 
     image.width = std::clamp(image.width, 0, kMaxCursorSize);
     image.height = std::clamp(image.height, 0, kMaxCursorSize);
     std::vector<uint8_t> black, white;
-    if (image.width == 0 || image.height == 0 || !RenderCursorBitmaps(cursor, image.width, image.height, black, white))
+    const bool rendered = image.width > 0 && image.height > 0 && RenderCursorBitmaps(source, image.width, image.height, black, white);
+    if (scaled)
+        DestroyCursor(scaled);
+    if (!rendered)
         return nullptr;
 
     // c = cursor over black (BGRA), k = (over white - over black) / 255 as signed RGBA
