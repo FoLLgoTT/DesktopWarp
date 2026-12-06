@@ -10,29 +10,68 @@ anamorphic lens.
 *Built-in test pattern (Ctrl+Alt+Shift+T) with `distortionFactorX=0.05`, `distortionFactorY=0.08`, `distortionBowY=1.1`.
 The mouse pointer is warped together with the desktop.*
 
-`DesktopWarp.exe` works with any DirectX 11 GPU (NVIDIA, AMD, Intel), uses a bicubic filter
-(widened where the warp shrinks the image, see [Image quality](#image-quality)), supports HDR desktops
-and adds about one frame of latency. It runs in the tray and is configured with `DesktopWarp.ini`.
+- **Geometry:** curvature, trapezoid and linearity, adjusted live in an on-screen calibration
+- **Grid correction:** free-form fine tuning with the mouse (3 x 3 to 9 x 9 points)
+- **Anamorphic lens:** squeezes the desktop for the lens, switched off automatically while a video player runs
+- **Virtual resolutions:** the warp stays on the screen when the resolution changes (black bars)
+- **HDR:** HDR desktops are warped in full brightness and color range
+- **Color calibration:** 3D LUTs for SDR and HDR
+- **Image quality:** bicubic or Lanczos 3 filter, linear light, anti-aliasing, anti-ringing, edge brightness compensation
 
-## How it works
+Works with any DirectX 11 GPU (NVIDIA, AMD, Intel) and adds about one frame of latency. It runs in the tray and is
+configured with `DesktopWarp.ini`.
 
-1. The monitor is captured via **Desktop Duplication** (GPU texture, no CPU copies).
-2. The mouse pointer is composited into the captured image using its real raster operation:
-   alpha pointers, mask pointers and inverting pointers such as the text I-beam.
-3. A **pixel shader** with a bicubic filter renders the warped image into a
-   DirectComposition window that covers the monitor. The window is
-   - always on top,
-   - click-through,
-   - never activated,
-   - excluded from every capture (`WDA_EXCLUDEFROMCAPTURE`, otherwise it would capture itself).
-4. The real mouse pointer is hidden (Magnification API) while it is on the warped monitor.
-   Mouse and keyboard work normally: a click always hits what is visible under the warped pointer.
+## Installation
 
-Rendering only happens when the image, the pointer or the parameters change. On an idle desktop the program uses practically no resources.
+### Setup (recommended)
 
-## Usage
+Download `DesktopWarp-Setup-<version>.exe` from [Releases](https://github.com/FoLLgoTT/DesktopWarp/releases) and run
+it. The setup asks for administrator rights and
 
-Start `DesktopWarp.exe`. It runs in the notification area (tray); right-click opens the menu.
+- installs the UIAccess build (see below) as `C:\Program Files\DesktopWarp\DesktopWarp.exe`,
+- signs it on this computer with a self-signed certificate that only this computer trusts
+  (`tools\UIAccessCert.ps1`; the private key is deleted right after signing, so nothing else can be signed with it),
+- offers "Start DesktopWarp with Windows" (same entry as the tray menu) and a desktop icon,
+- closes a running DesktopWarp before updating and starts it again at the end.
+
+Uninstall via Settings > Apps: removes the program, the certificate and the autostart entry.
+The configuration `%APPDATA%\DesktopWarp\DesktopWarp.ini` is kept; it is created from the default INI on first start.
+
+### Why UIAccess
+
+Windows puts the Start menu, search, Alt+Tab, the notification center, toast notifications and, while the Start menu
+is open, also the taskbar into window bands above all "always on top" windows. With a normal program they appear
+unwarped on top of the overlay. Only a program with **UIAccess** can place its window above these bands, and Windows
+only starts it if it is signed with a trusted certificate and located in a secure folder such as Program Files: that is
+what the setup takes care of. The log shows `Window band: UIAccess` when it works.
+
+### Without the setup
+
+The build (see [Development](#development)) produces `DesktopWarp.exe` and the UIAccess variant `DesktopWarpUIA.exe`
+(same program, manifest with `uiAccess="true"`).
+
+- `DesktopWarp.exe` runs from any folder, without UIAccess. Its INI is `DesktopWarp.ini` next to the exe.
+- `DesktopWarpUIA.exe` started from the build folder fails with "A referral was returned from the server". Install
+  it with the setup built locally (`cmake --build build --target installer`, requires
+  [Inno Setup](https://jrsoftware.org/isinfo.php) 6.3+, e.g. `winget install JRSoftware.InnoSetup`; the script is
+  `installer\DesktopWarp.iss`), or in an **administrator** PowerShell with:
+
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File tools\Install-UIAccess.ps1             # install / update after a rebuild
+  powershell -ExecutionPolicy Bypass -File tools\Install-UIAccess.ps1 -Uninstall  # remove everything again
+  ```
+
+  The script does the same as the setup (without the autostart option) and copies the build folder's INI as template
+  (copy a calibrated `build\DesktopWarp.ini` to `%APPDATA%\DesktopWarp` if you want to keep your values).
+  Start the installed program via the shortcut, Explorer or `ShellExecute` (`Start-Process`, `start`);
+  `CreateProcess` cannot start UIAccess programs.
+
+## Quick start
+
+1. Start DesktopWarp. It runs in the notification area (tray); right-click opens the menu.
+2. Open the calibration with Ctrl+Alt+Shift+K, switch the test pattern on with T and adjust the geometry
+   (see [Calibration](#calibration)). Press S to save.
+3. Tick "Start with Windows" in the tray menu.
 
 | Hotkey | Function |
 |---|---|
@@ -41,28 +80,14 @@ Start `DesktopWarp.exe`. It runs in the notification area (tray); right-click op
 | Ctrl+Alt+Shift+K | Open the calibration |
 | Ctrl+Alt+Shift+Q | Quit |
 
-Changes to `DesktopWarp.ini` are applied automatically; the tray menu also has "Edit configuration".
+The configuration is `%APPDATA%\DesktopWarp\DesktopWarp.ini` when the program folder is read-only (installed with the
+setup), otherwise `DesktopWarp.ini` next to the exe. Changes to it are applied automatically; the tray menu also has
+"Edit configuration". All settings are listed in the [Configuration reference](#configuration-reference).
 
-```text
-DesktopWarp [options]
-  --list                list monitors
-  --autostart on|off    start with Windows (this exe, plus --config if given), then exit
-  --config <file>       INI file (default: DesktopWarp.ini next to the exe, or
-                        %APPDATA%\DesktopWarp\DesktopWarp.ini if that folder is read-only)
-  --display <d>         number from --list or GDI name, e.g. \\.\DISPLAY2 (otherwise [Settings] display)
-  --canvas <c>          warp reference: auto, desktop or e.g. 3840x2160 (otherwise [Settings] canvas)
-  --calibrate           start with the calibration
-  --<parameter> <value> override a parameter at startup, e.g. --distortionFactorX 0.05
-  --log <file>          write messages to a file
-  --selftest            function test: click-through, mouse pointer, capture exclusion, frame rate
-  --snapshot <file>     save the warped image as BMP (the overlay is invisible in screenshots)
-  --duration <s>        exit after s seconds
-```
-
-**Start with Windows:** tick "Start with Windows" in the tray menu (or run `DesktopWarp --autostart on`).
-This adds the running exe to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (per user, no admin rights;
-also shown in Task Manager > Startup apps). Enable it from the copy you actually use, e.g. the installed UIAccess
-version. If the overlay starts before the display is ready, it retries automatically.
+**Start with Windows** adds the running exe to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (per user, no
+admin rights; also shown in Task Manager > Startup apps; or run `DesktopWarp --autostart on`). Enable it from the copy
+you actually use, e.g. the installed UIAccess version. If the overlay starts before the display is ready, it retries
+automatically.
 
 ## Calibration
 
@@ -136,9 +161,12 @@ size is the default 5.
 Curved screens often look darker at the sides. `edgeBrightnessX` and `edgeBrightnessY` (calibration or INI) brighten
 the left/right and top/bottom edges relative to the center, e.g. 0.2 = edges 20 % brighter. Nothing can be brighter
 than white, so the center is dimmed instead and the corners keep their full brightness. Use the white or gray test
-pattern to judge it. The compensation is applied in linear light, in SDR and HDR.
+pattern to judge it. The compensation is applied in linear light, in SDR and HDR. The 8-bit SDR output is dithered
+with noise below half a step, so dark gradients show no bands; values exactly on a step, such as black, stay unchanged.
 
-## Virtual resolutions and black bars (canvas)
+## Projection setup
+
+### Virtual resolutions and black bars (canvas)
 
 The projection screen keeps its size even when, for example, a MovieStarter sets 3840x1600 for a movie.
 The warp is therefore relative to the entire output signal including black bars, not to the desktop.
@@ -157,11 +185,10 @@ e.g. `Canvas 3840x2160, desktop 2560x1600 at 640,280 (no scaling, centered)`.
 If the driver sends a smaller resolution directly as the signal (e.g. 1920x1080) and the projector scales it to the full area,
 the canvas equals the desktop again. This is correct because the formula works with normalized coordinates.
 
-Limitation: the overlay can only draw inside the desktop.
-Image parts that the warp would move into the bars (negative factors, barrel shape) are cut off.
-Positive factors pull the image inwards and are not a problem.
+The overlay can only draw inside the desktop: image parts that the warp would move into the bars (negative factors,
+barrel shape) are cut off. Positive factors pull the image inwards and are not a problem.
 
-## Anamorphic lens
+### Anamorphic lens
 
 An anamorphic lens stretches the projected image horizontally (e.g. by 1.33). `[Geometry] anamorphicFactor` compensates
 for it: the desktop is squeezed horizontally by 1/factor around the center of the native canvas, and the lens
@@ -179,10 +206,10 @@ the squeeze is switched off automatically and switched on again when they exit (
 log and the calibration display):
 
 ```ini
-anamorphicOffProcesses=mpc-hc64.exe, mpc-hc.exe, mpc-be64.exe, mpc-be.exe, mpv.exe   ; default; comma separated, ".exe" optional, empty = never
+anamorphicOffProcesses=mpc-hc64.exe, mpc-hc.exe, mpc-be64.exe, mpc-be.exe, mpv.exe   ; comma separated, ".exe" optional, empty = never
 ```
 
-## HDR
+### HDR
 
 With HDR switched on in Windows, the desktop is captured and shown as linear scRGB (16-bit float): HDR videos and
 games keep their full brightness and color range through the warp. `[Settings] hdr=off` uses the 8-bit capture
@@ -196,43 +223,7 @@ instead, which Windows delivers tone mapped (changing it rebuilds the overlay).
 - The current state is shown in the tray tooltip (e.g. `active on \\.\DISPLAY1, HDR, SDR white 240 nits`,
   `HDR display in 8 bit` or `SDR`), in the `HDR:` line of the calibration display and in the log.
 
-## Image quality
-
-The image is resampled with a bicubic filter (4x4 source pixels) or Lanczos 3 (6x6). Where the warp shrinks the image, for example with the
-anamorphic squeeze (1.33 source pixels per output pixel) or a barrel correction, a fixed 4x4 filter would skip
-source pixels: fine text and patterns would flicker and show moiré. With `[Settings] antiAliasing=on` (default) the
-filter is widened in these areas by the local shrink factor (per axis, up to 3) so that it covers every source pixel.
-A slight shrink up to 10 % (typical for a curved screen) hardly aliases and keeps the 4x4 filter; above it the
-filter widens gradually and reaches the full shrink factor at 1.5. Where the warp does not shrink the image, the 4x4
-filter is used unchanged. `antiAliasing=off` always uses the 4x4 filter.
-
-Further settings in `[Settings]`:
-
-| Setting | Effect |
-|---|---|
-| `linearLight=on` (default) | SDR is filtered in linear light: the desktop is read through an sRGB view (the GPU converts for free) and encoded again at the end. Between two pixels a thin bright line or text keeps its brightness instead of getting darker and thinner, and colored edges get no dark fringes; where the warp shrinks the image (anamorphic squeeze), fine patterns keep their average brightness. Aliasing on fine detail is slightly weaker. In exchange, thin dark lines on a bright background (dark text in light mode) get a little lighter. `off` filters the sRGB values directly: bright and dark details are softened about equally. HDR is always linear. |
-| `filter=sharp` (default) | Cubic convolution with a = -1: the sharpest cubic filter. `catmullrom` overshoots about half as much, `mitchell` is softer and has no seams even without anti-ringing. `lanczos` (Lanczos 3, 6x6 source pixels) is sharper still and keeps fine detail best, at more than twice the cost (see below). |
-| `antiRinging=on` (default) | The sharp filters overshoot next to hard edges and draw light and dark seams along them. Anti-ringing limits each pixel to the range of the nearest source pixels (2x2, or the pixels under the widened filter where the image is shrunk): the seams disappear, edges stay just as steep and smooth areas are unchanged. No effect with `mitchell`, which does not overshoot. `off` keeps the overshoot. |
-
-- With the brightness compensation (`edgeBrightnessX/Y`) the 8-bit SDR output is dithered with noise below half a
-  step, so dark gradients show no bands. Values that lie exactly on a step, such as black, stay unchanged.
-- In HDR, values below zero (overshoot of the filter at hard edges with `antiRinging=off`) are cut off: in scRGB they
-  would be colors outside of sRGB and show as colored fringes.
-- With `linearLight=on` the OSD and the mouse pointer are blended in linear light, as in HDR.
-- Cost at 3840x2160 on an RTX 3060 Ti, per frame: the default settings about 1.4 ms with a curved screen, 1.8 ms
-  with an anamorphic lens 1.33 and 2.3 ms at 2.0. Of this, `linearLight=on` and `antiRinging=on` together take about
-  0.05 to 0.1 ms (0.25 ms at a shrink above 1.5); `catmullrom` and `mitchell` cost the same as `sharp`. `lanczos`
-  takes about 3.4 ms with a curved screen and 4 to 4.8 ms with a lens.
-
-GPU time per frame at 3840x2160 on an RTX 3060 Ti (rendering only happens when the image changes):
-
-| Warp | `antiAliasing=off` | `on` |
-|---|---|---|
-| curved screen or barrel correction only | 0.76 ms | 0.76 ms |
-| curved screen + anamorphic 1.33 | 0.66 ms | 0.95 ms |
-| curved screen + anamorphic 2.0 | 0.56 ms | 1.51 ms |
-
-## Color calibration (3D LUT)
+### Color calibration (3D LUT)
 
 A 3D LUT in the `.cube` format corrects the colors, the gray balance and the gamma (SDR) or the PQ tracking (HDR) of
 the display, e.g. one created with DisplayCAL/ArgyllCMS, Calman or ColourSpace. There is one for each output mode;
@@ -259,51 +250,99 @@ lutOffProcesses=mpv.exe          ; while one of these programs runs, no LUT is a
 - `lutOffProcesses` works like `anamorphicOffProcesses`, for players that apply their own calibration.
 - With `hdr=off` on an HDR display, or without HDR capture, no LUT is applied.
 
-## Start menu and taskbar (UIAccess)
+## Image quality
 
-Windows puts the Start menu, search, Alt+Tab, the notification center, toast notifications and, while the Start menu
-is open, also the taskbar into window bands above all "always on top" windows. With the normal `DesktopWarp.exe` they
-appear unwarped on top of the overlay.
+The image is resampled with a bicubic filter (4x4 source pixels) or Lanczos 3 (6x6). Where the warp shrinks the image, for example with the
+anamorphic squeeze (1.33 source pixels per output pixel) or a barrel correction, a fixed 4x4 filter would skip
+source pixels: fine text and patterns would flicker and show moiré. With `[Settings] antiAliasing=on` (default) the
+filter is widened in these areas by the local shrink factor (per axis, up to 3) so that it covers every source pixel.
+A slight shrink up to 10 % (typical for a curved screen) hardly aliases and keeps the 4x4 filter; above it the
+filter widens gradually and reaches the full shrink factor at 1.5. Where the warp does not shrink the image, the 4x4
+filter is used unchanged. `antiAliasing=off` always uses the 4x4 filter.
 
-Only a program with **UIAccess** can place its window above these bands. The build therefore also produces
-`DesktopWarpUIA.exe` (same program, manifest with `uiAccess="true"`). Windows only starts it if it is signed with a
-trusted certificate and located in a secure folder; started from the build folder it fails with
-"A referral was returned from the server".
+Further settings in `[Settings]`:
 
-### Setup (recommended)
+| Setting | Effect |
+|---|---|
+| `linearLight=on` (default) | SDR is filtered in linear light: the desktop is read through an sRGB view (the GPU converts for free) and encoded again at the end. Between two pixels a thin bright line or text keeps its brightness instead of getting darker and thinner, and colored edges get no dark fringes; where the warp shrinks the image (anamorphic squeeze), fine patterns keep their average brightness. Aliasing on fine detail is slightly weaker. In exchange, thin dark lines on a bright background (dark text in light mode) get a little lighter. `off` filters the sRGB values directly: bright and dark details are softened about equally. HDR is always linear. |
+| `filter=sharp` (default) | Cubic convolution with a = -1: the sharpest cubic filter. `catmullrom` overshoots about half as much, `mitchell` is softer and has no seams even without anti-ringing. `lanczos` (Lanczos 3, 6x6 source pixels) is sharper still and keeps fine detail best, at more than twice the cost (see below). |
+| `antiRinging=on` (default) | The sharp filters overshoot next to hard edges and draw light and dark seams along them. Anti-ringing limits each pixel to the range of the nearest source pixels (2x2, or the pixels under the widened filter where the image is shrunk): the seams disappear, edges stay just as steep and smooth areas are unchanged. No effect with `mitchell`, which does not overshoot. `off` keeps the overshoot. |
 
-`cmake --build build --target installer` creates `build\installer\DesktopWarp-Setup-<version>.exe`
-(requires [Inno Setup](https://jrsoftware.org/isinfo.php) 6.3+, e.g. `winget install JRSoftware.InnoSetup`;
-the script is `installer\DesktopWarp.iss`). The setup asks for administrator rights and
+- In HDR, values below zero (overshoot of the filter at hard edges with `antiRinging=off`) are cut off: in scRGB they
+  would be colors outside of sRGB and show as colored fringes.
+- With `linearLight=on` the OSD and the mouse pointer are blended in linear light, as in HDR.
 
-- installs the UIAccess build as `C:\Program Files\DesktopWarp\DesktopWarp.exe`,
-- signs it on this computer with a self-signed certificate that only this computer trusts
-  (`tools\UIAccessCert.ps1`; the private key is deleted right after signing, so nothing else can be signed with it),
-- offers "Start DesktopWarp with Windows" (same entry as the tray menu) and a desktop icon,
-- closes a running DesktopWarp before updating and starts it again at the end.
+GPU time per frame at 3840x2160 on an RTX 3060 Ti (rendering only happens when the image changes):
 
-Uninstall via Settings > Apps: removes the program, the certificate and the autostart entry.
-The configuration `%APPDATA%\DesktopWarp\DesktopWarp.ini` is kept; it is created from the default INI on first start
-(copy a calibrated `build\DesktopWarp.ini` there if you want to keep your values).
+| Warp | Default settings | `filter=lanczos` |
+|---|---|---|
+| curved screen | 1.4 ms | 3.4 ms |
+| curved screen + anamorphic 1.33 | 1.8 ms | about 4 ms |
+| curved screen + anamorphic 2.0 | 2.3 ms | about 4.8 ms |
 
-### Script
+- `linearLight=on` and `antiRinging=on` together take about 0.05 to 0.1 ms of this (0.25 ms at a shrink above 1.5).
+- `catmullrom` and `mitchell` cost the same as `sharp`.
+- `antiAliasing=off` saves the widened filter with a lens: about 0.3 ms at 1.33 and 1 ms at 2.0.
 
-Without Inno Setup, in an **administrator** PowerShell:
+## Configuration reference
 
-```powershell
-powershell -ExecutionPolicy Bypass -File tools\Install-UIAccess.ps1             # install / update after a rebuild
-powershell -ExecutionPolicy Bypass -File tools\Install-UIAccess.ps1 -Uninstall  # remove everything again
+`DesktopWarp.ini` (see [Quick start](#quick-start) for its location). Values set in the calibration are saved with S.
+
+### [Geometry]
+
+| Key | Default | Meaning |
+|---|---|---|
+| `distortionFactorX` | 0 | curvature of vertical lines (curved screen); negative = barrel shape |
+| `distortionFactorY` | 0 | curvature of horizontal lines |
+| `distortionCenterX` | 1 | 1 = symmetrical, 0 = only bottom, 2 = only top |
+| `distortionCenterY` | 1 | 1 = symmetrical, 0 = only bottom, 2 = only top |
+| `distortionBowY` | 1 | 1 = none, >1 bow to the bottom, <1 bow to the top |
+| `trapezTop`, `trapezBottom` | 1 | trapezoid factor at the top / bottom (values < 1 avoid cutting the edges) |
+| `linearityCorrectionX`, `linearityCorrectionY` | 1 | horizontal / vertical linearity, for an anamorphic lens |
+| `anamorphicFactor` | 1 | aspect ratio change of the lens, e.g. 1.33; 1 = no lens ([Anamorphic lens](#anamorphic-lens)) |
+| `edgeBrightnessX`, `edgeBrightnessY` | 0 | brighten the edges relative to the center, 0.2 = 20 % ([Brightness at the edges](#brightness-at-the-edges)) |
+| `gridSize`, `grid` | 5, none | free-form correction, set with G in the calibration ([Grid](#grid-free-form-correction)) |
+
+### [Settings]
+
+| Key | Default | Meaning |
+|---|---|---|
+| `display` | empty | empty = the only display, otherwise `\\.\DISPLAY2` or a number from `DesktopWarp --list` |
+| `canvas` | `auto` | warp reference: `auto`, `desktop` or e.g. `3840x2160` ([canvas](#virtual-resolutions-and-black-bars-canvas)) |
+| `anamorphicOffProcesses` | MPC-HC, MPC-BE, mpv | programs that switch `anamorphicFactor` off while they run; empty = never |
+| `hdr` | `auto` | `auto` = warp an HDR desktop in HDR, `off` = 8-bit tone mapped capture ([HDR](#hdr)) |
+| `lutSdr`, `lutHdr` | empty | 3D LUT files for SDR / HDR output ([Color calibration](#color-calibration-3d-lut)) |
+| `lutOffProcesses` | empty | programs that switch the 3D LUT off while they run |
+| `antiAliasing` | `on` | widen the filter where the warp shrinks the image ([Image quality](#image-quality)) |
+| `linearLight` | `on` | filter SDR in linear light |
+| `filter` | `sharp` | `sharp`, `catmullrom`, `mitchell` or `lanczos` |
+| `antiRinging` | `on` | no light/dark seams next to hard edges |
+| `calibrationKeys` | `all` | `all` = no key reaches other programs during the calibration, `own` = only its own keys |
+
+Process lists are comma separated; ".exe" is optional. They are checked once per second.
+
+### Command line
+
+```text
+DesktopWarp [options]
+  --list                list monitors
+  --autostart on|off    start with Windows (this exe, plus --config if given), then exit
+  --config <file>       INI file (default: DesktopWarp.ini next to the exe, or
+                        %APPDATA%\DesktopWarp\DesktopWarp.ini if that folder is read-only)
+  --display <d>         number from --list or GDI name, e.g. \\.\DISPLAY2 (otherwise [Settings] display)
+  --canvas <c>          warp reference: auto, desktop or e.g. 3840x2160 (otherwise [Settings] canvas)
+  --calibrate           start with the calibration
+  --<parameter> <value> override a parameter at startup, e.g. --distortionFactorX 0.05
+  --log <file>          write messages to a file
+  --selftest            function test: click-through, mouse pointer, capture exclusion, frame rate
+  --snapshot <file>     save the warped image as BMP (the overlay is invisible in screenshots)
+  --duration <s>        exit after s seconds
 ```
-
-The script does the same as the setup (without the autostart option) and copies the build folder's INI as template.
-
-Start it via the shortcut, Explorer or `ShellExecute` (`Start-Process`, `start`); `CreateProcess` cannot start UIAccess
-programs. The log shows `Window band: UIAccess` when it works.
 
 ## Limitations
 
-- Without UIAccess (see above): Start menu, search, Alt+Tab, notification center, toast notifications and the taskbar
-  while the Start menu is open appear unwarped on top of the overlay.
+- Without UIAccess (see [Why UIAccess](#why-uiaccess)): Start menu, search, Alt+Tab, notification center, toast
+  notifications and the taskbar while the Start menu is open appear unwarped on top of the overlay.
 - Lock screen, UAC prompts and Ctrl+Alt+Del run on a separate desktop and are not warped.
   The overlay rebuilds itself automatically afterwards.
 - Copy-protected content (DRM videos, e.g. Netflix in the browser) appears black in the capture.
@@ -312,7 +351,27 @@ programs. The log shows `Window band: UIAccess` when it works.
 - Animated mouse pointers (busy spinner) are drawn as a still image.
 - If the program exits unexpectedly, Windows restores the mouse pointer by itself.
 
-## Building
+## How it works
+
+1. The monitor is captured via **Desktop Duplication** (GPU texture, no CPU copies).
+2. The mouse pointer is composited into the captured image using its real raster operation:
+   alpha pointers, mask pointers and inverting pointers such as the text I-beam.
+3. A **pixel shader** renders the warped image into a DirectComposition window that covers the monitor. The window is
+   - always on top,
+   - click-through,
+   - never activated,
+   - excluded from every capture (`WDA_EXCLUDEFROMCAPTURE`, otherwise it would capture itself).
+4. The real mouse pointer is hidden (Magnification API) while it is on the warped monitor.
+   Mouse and keyboard work normally: a click always hits what is visible under the warped pointer.
+
+Rendering only happens when the image, the pointer or the parameters change. On an idle desktop the program uses practically no resources.
+
+The native resolution of the monitor is always used; the shader parameters `widthNative`/`heightNative`
+are omitted (shader zoom = 1).
+
+## Development
+
+### Building
 
 Windows 10 (2004 or newer) or Windows 11, x64, Visual Studio 2022/2026 with the C++ workload.
 
@@ -322,34 +381,33 @@ cmake --build build
 ctest --test-dir build
 ```
 
-This builds `DesktopWarp.exe` and the UIAccess variant `DesktopWarpUIA.exe` (see above).
+This builds `DesktopWarp.exe` and the UIAccess variant `DesktopWarpUIA.exe` (see [Installation](#without-the-setup)).
+`cmake --build build --target installer` also creates the setup `build\installer\DesktopWarp-Setup-<version>.exe`.
 The shader `overlay/Warp.hlsl` is compiled at build time with `fxc` from the Windows SDK (part of the C++ workload)
 and embedded into the exe, so the program does not compile it at startup.
 Alternatively, open the folder in Visual Studio (CMake project). `DesktopWarp.ini` is copied next to the exe on the first build. An existing, calibrated INI there is never overwritten.
+
+With Ninja, the compiler always runs with English messages (`VSLANG=1033`): Ninja finds the header dependencies in
+the `/showIncludes` output, whose wording depends on the Visual Studio language.
 
 The icon (a curved projection screen) `res/DesktopWarp.ico` is generated by `res/MakeIcon.ps1`
 (`powershell -ExecutionPolicy Bypass -File res\MakeIcon.ps1`) and embedded via `res/DesktopWarp.rc`. The script also
 writes `docs/logo.png` (README) and `docs/social-preview.png` (GitHub: Settings > General > Social preview).
 
-Tests:
+### Tests
 
-- `WarpMathTests` checks the CPU port of the formula.
+- `WarpMathTests` checks the CPU port of the formula, the INI handling and the `.cube` parser.
 - `WarpShaderTests` renders the shader with the D3D11 software rasterizer (WARP) over a texture that contains its own
   coordinates. It checks the mapping against the CPU formula, the black border, canvas letterboxing/pillarboxing,
   the anti-aliasing filter, the grid correction (3 x 3 to 9 x 9), the test patterns, the edge brightness, the
   crosshair and grid markers, the mouse pointer and OSD compositing in SDR, SDR linear light and HDR, the cubic filter
   variants and Lanczos 3 (also widened), anti-ringing, the exact 8-bit round trip and the brightness of thin lines in
-  linear light, the HDR clamp and the dithering.
-
-With Ninja, the compiler always runs with English messages (`VSLANG=1033`): Ninja finds the header dependencies in
-the `/showIncludes` output, whose wording depends on the Visual Studio language.
+  linear light, the HDR clamp, the dithering and the 3D LUTs for SDR and HDR.
 
 Every push to `main` and every pull request is built and tested by GitHub Actions (`.github/workflows/ci.yml`); the
 exes and the setup are kept as a build artifact for 14 days.
 
-The shader parameters `widthNative`/`heightNative` are omitted. The native resolution of the monitor is always used (shader zoom = 1).
-
-## Releases
+### Releases
 
 Push a version tag matching the `project(... VERSION ...)` value in `CMakeLists.txt`, for example `v1.0.0`, to build
 and test the Windows setup and create a draft GitHub Release with the installer attached. Review and publish the
