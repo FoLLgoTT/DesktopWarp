@@ -21,6 +21,7 @@ struct SharedState
     bool crosshair = false;              // lines through the mouse pointer
     bool linearLight = true;             // [Settings] linearLight, changeable in the calibration
     int filter = 0;                      // [Settings] filter, index in GetFilterTable()
+    bool antiRinging = true;             // [Settings] antiRinging
     std::wstring canvasInfo;
     std::wstring display;                // GDI name of the warped output, empty = no overlay yet
     std::wstring hdrInfo;                // e.g. "on (SDR white 240 nits)", empty = no overlay
@@ -66,7 +67,7 @@ private:
     bool HandleMouse(WPARAM message, POINT pt);  // true = swallow
     void SetGridMode(bool on);
     void PushUndo(int target);                    // call with the mutex held, before a change
-    size_t RowCount() const;                      // geometry parameters + linear light + filter
+    size_t RowCount() const;                      // geometry parameters + linear light + filter + anti-ringing
     void MoveGridPoint(int index, double dx, double dy);  // canvas units, mutex held
     void UpdateOsd();
     void ThreadMain();
@@ -98,6 +99,7 @@ private:
         WarpParams params;
         bool linearLight;
         int filter;
+        bool antiRinging;
     };
     std::vector<UndoEntry> m_undo;
     int m_undoTarget = -1000;    // what the last undo entry was for: repeated changes of the same thing are merged

@@ -216,17 +216,20 @@ namespace
         CHECK(settings(L"filter", L"catmullrom", s) && s.filter == 1 && GetFilterTable()[1].c == 0.5);
         CHECK(settings(L"filter", L"Mitchell", s) && s.filter == 2 && std::abs(GetFilterTable()[2].b - 1.0 / 3.0) < 1e-12);
         CHECK(settings(L"filter", L"sharp", s) && s.filter == 0 && GetFilterTable()[0].b == 0.0 && GetFilterTable()[0].c == 1.0);
+        CHECK(settings(L"filter", L"lanczos", s) && s.filter == 3 && GetFilterTable()[3].lanczos && !GetFilterTable()[0].lanczos);
         CHECK(!settings(L"filter", L"original", s));
         CHECK(settings(L"linearLight", L"off", s) && !s.linearLight);
         CHECK(!settings(L"linearLight", L"maybe", s));
-        CHECK(Settings{}.linearLight && Settings{}.filter == 0);
+        CHECK(settings(L"antiRinging", L"off", s) && !s.antiRinging);
+        CHECK(!settings(L"antiRinging", L"1x", s));
+        CHECK(Settings{}.linearLight && Settings{}.filter == 0 && Settings{}.antiRinging);
 
         // saved from the calibration and read back
         DeleteFileW(path.c_str());
         std::wstring error;
-        CHECK(SaveImageSettings(path, false, 2, error));
+        CHECK(SaveImageSettings(path, false, 3, false, error));
         Config saved;
-        CHECK(LoadConfig(path, saved, error) && !saved.settings.linearLight && saved.settings.filter == 2);
+        CHECK(LoadConfig(path, saved, error) && !saved.settings.linearLight && saved.settings.filter == 3 && !saved.settings.antiRinging);
         DeleteFileW(path.c_str());
     }
 

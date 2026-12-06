@@ -16,17 +16,19 @@ struct Settings
     bool antiAliasing = true;  // widen the filter where the warp shrinks the image
     bool linearLight = true;   // SDR: filter in linear light instead of on the sRGB values
     int filter = 0;            // index in GetFilterTable(), 0 = sharp
+    bool antiRinging = true;   // clamp the filter result to the nearest source texels (no seams at hard edges)
     // While the calibration is open, keys without Alt/Windows key never reach other programs (not only its own keys).
     bool calibrationBlocksAllKeys = true;
 };
 
-// Cubic filters (filter= in [Settings]) as Mitchell-Netravali B and C. Index 0 is the default.
+// Filters (filter= in [Settings]): cubic as Mitchell-Netravali B and C, or Lanczos 3. Index 0 is the default.
 struct FilterInfo
 {
     const wchar_t* name;   // INI value
     const wchar_t* label;  // calibration display
     double b;
     double c;
+    bool lanczos = false;  // Lanczos 3 (b, c unused)
 };
 const std::vector<FilterInfo>& GetFilterTable();
 
@@ -42,5 +44,5 @@ bool ParseDouble(const std::wstring& text, double& value);
 std::vector<std::wstring> ParseProcessList(const std::wstring& text);
 bool LoadConfig(const std::wstring& path, Config& config, std::wstring& error);
 bool SaveParams(const std::wstring& path, const WarpParams& params, std::wstring& error);
-// linearLight and filter in [Settings] (changed in the calibration)
-bool SaveImageSettings(const std::wstring& path, bool linearLight, int filter, std::wstring& error);
+// linearLight, filter and antiRinging in [Settings] (changed in the calibration)
+bool SaveImageSettings(const std::wstring& path, bool linearLight, int filter, bool antiRinging, std::wstring& error);

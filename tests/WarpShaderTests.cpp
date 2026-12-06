@@ -97,20 +97,22 @@ namespace
     }
 
     // Returns the number of mismatching pixels.
-    int Compare(Gpu& gpu, const char* name, const WarpParams& params, const Canvas* canvas = nullptr, float filterB = 0.0f, float filterC = 1.0f)
+    int Compare(Gpu& gpu, const char* name, const WarpParams& params, const Canvas* canvas = nullptr, float filterB = 0.0f, float filterC = 1.0f,
+                bool lanczos = false, float antiRinging = 1.0f, double margin = 3.0)
     {
         const Canvas full{ kWidth, kHeight, { 0, 0, kWidth, kHeight } };
         if (!canvas)
             canvas = &full;
         WarpConstants constants = MakeWarpConstants(params, kWidth, kHeight);
         SetCanvas(constants, *canvas);
-        SetFilter(constants, filterB, filterC);
+        SetFilter(constants, filterB, filterC, lanczos);
+        constants.antiRinging = antiRinging;
         const auto image = Render(gpu, constants);
         int mismatches = 0;
         int checkedInside = 0;
         int checkedOutside = 0;
         double maxError = 0.0;
-        const double margin = 3.0;
+        // texels near the edge of the picture: the kernel reaches outside (black), compared only beyond the margin
 
         for (unsigned y = 0; y < kHeight; ++y)
         {
@@ -155,7 +157,7 @@ namespace
     // Anti-aliasing: one-pixel vertical stripes (0, 1, 0, 1, ...) squeezed by the anamorphic factor. Without the
     // widened filter the 4x4 kernel skips stripes and the output alternates (aliasing/moire); with it the stripes
     // average out to 0.5. Returns the largest deviation from 0.5 in the interior.
-    float StripeDeviation(Gpu& gpu, double anamorphicFactor, float antiAliasing)
+    float StripeDeviation(Gpu& gpu, double anamorphicFactor, float antiAliasing, bool lanczos)
     {
         std::vector<float> texels(kWidth * kHeight * 4, 0.0f);
         for (unsigned y = 0; y < kHeight; ++y)
@@ -184,6 +186,7 @@ namespace
         lens.anamorphicFactor = anamorphicFactor;
         WarpConstants c = MakeWarpConstants(lens, kWidth, kHeight);
         c.antiAliasing = antiAliasing;
+        SetFilter(c, 0.0, 1.0, lanczos);
         gpu.pass.Draw(gpu.context.Get(), gpu.rtv.Get(), kWidth, kHeight, view.Get(), nullptr, nullptr, c);
         gpu.context->CopyResource(gpu.staging.Get(), gpu.target.Get());
         D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -203,12 +206,13 @@ namespace
     }
 
     // 1.33: unrolled 6x4 filter, 1.8: filter with dynamic size
-    int AntiAliasingTest(Gpu& gpu, double anamorphicFactor)
+    int AntiAliasingTest(Gpu& gpu, double anamorphicFactor, bool lanczos = false)
     {
-        const float plain = StripeDeviation(gpu, anamorphicFactor, 0.0f);
-        const float smooth = StripeDeviation(gpu, anamorphicFactor, 1.0f);
+        const float plain = StripeDeviation(gpu, anamorphicFactor, 0.0f, lanczos);
+        const float smooth = StripeDeviation(gpu, anamorphicFactor, 1.0f, lanczos);
         const bool ok = smooth < 0.1f && plain > 0.3f;
-        std::printf("anti-alias %.2f stripe deviation off %.3f, on %.3f  -> %s\n", anamorphicFactor, plain, smooth, ok ? "ok" : "FAILED");
+        std::printf("anti-alias %.2f%s stripe deviation off %.3f, on %.3f  -> %s\n", anamorphicFactor, lanczos ? " lanczos" : "", plain,
+                    smooth, ok ? "ok" : "FAILED");
         return ok ? 0 : 1;
     }
 
@@ -567,6 +571,7 @@ namespace
         WarpConstants c = MakeWarpConstants(HalfPixelShift(), kWidth, kHeight);
         c.hdr = 1.0f;
         c.sdrWhite = 2.5f;
+        c.antiRinging = 0.0f;  // the filter must overshoot here
         gpu.pass.Draw(gpu.context.Get(), gpu.rtv.Get(), kWidth, kHeight, view.Get(), nullptr, nullptr, c);
         gpu.context->CopyResource(gpu.staging.Get(), gpu.target.Get());
         D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -583,6 +588,130 @@ namespace
         const bool ok = lowest >= 0.0f && highest > 4.0f;  // the overshoot above the bright side stays
         std::printf("HDR clamp      lowest %.3f, highest %.3f  -> %s\n", lowest, highest, ok ? "ok" : "FAILED");
         return ok ? 0 : 1;
+    }
+
+    // Hard edge 0 | 1 between two source pixels, horizontal and squeezed: without anti-ringing the sharp filters
+    // overshoot below 0 and above 1 next to it, with it the result stays inside 0..1 and the edge is still as steep
+    // (the pixel on the edge is about 0.5). Returns the failures for one filter.
+    int AntiRingingTest(Gpu& gpu, const char* name, double b, double c, bool lanczos)
+    {
+        std::vector<float> texels(kWidth * kHeight * 4, 0.0f);
+        for (unsigned i = 0; i < kWidth * kHeight; ++i)
+        {
+            const float v = (i % kWidth) >= 80 ? 1.0f : 0.0f;
+            texels[i * 4 + 0] = texels[i * 4 + 1] = texels[i * 4 + 2] = v;
+            texels[i * 4 + 3] = 1.0f;
+        }
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = kWidth;
+        desc.Height = kHeight;
+        desc.MipLevels = desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_IMMUTABLE;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const D3D11_SUBRESOURCE_DATA init{ texels.data(), kWidth * 16, 0 };
+        ComPtr<ID3D11Texture2D> tex;
+        ComPtr<ID3D11ShaderResourceView> view;
+        if (FAILED(gpu.device->CreateTexture2D(&desc, &init, &tex)) || FAILED(gpu.device->CreateShaderResourceView(tex.Get(), nullptr, &view)))
+            return 1;
+        WarpParams squeezed = HalfPixelShift();
+        squeezed.anamorphicFactor = 1.25;
+        auto range = [&](const WarpParams& p, float antiRinging, float& lowest, float& highest, float& edge) {
+            WarpConstants k = MakeWarpConstants(p, kWidth, kHeight);
+            SetFilter(k, b, c, lanczos);
+            k.antiRinging = antiRinging;
+            gpu.pass.Draw(gpu.context.Get(), gpu.rtv.Get(), kWidth, kHeight, view.Get(), nullptr, nullptr, k);
+            gpu.context->CopyResource(gpu.staging.Get(), gpu.target.Get());
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            lowest = 1.0f;
+            highest = 0.0f;
+            edge = 0.0f;
+            if (FAILED(gpu.context->Map(gpu.staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+                return;
+            const float* row = reinterpret_cast<const float*>(static_cast<const char*>(mapped.pData) + (kHeight / 2) * mapped.RowPitch);
+            for (unsigned x = 60; x < 100; ++x)
+            {
+                lowest = std::min(lowest, row[x * 4]);
+                highest = std::max(highest, row[x * 4]);
+            }
+            edge = row[80 * 4];  // shifted by half a pixel: exactly between the 0 and the 1 pixel
+            gpu.context->Unmap(gpu.staging.Get(), 0);
+        };
+        int failures = 0;
+        float lo, hi, edge, loAr, hiAr, edgeAr, loSq, hiSq, unused;
+        range(HalfPixelShift(), 0.0f, lo, hi, edge);
+        range(HalfPixelShift(), 1.0f, loAr, hiAr, edgeAr);
+        range(squeezed, 1.0f, loSq, hiSq, unused);
+        if (lo > -0.02f || hi < 1.02f)  // the filter itself rings
+            ++failures;
+        if (loAr < 0.0f || hiAr > 1.0f || loSq < 0.0f || hiSq > 1.0f || std::abs(edge - edgeAr) > 1e-4f || std::abs(edgeAr - 0.5f) > 0.01f)
+            ++failures;
+        std::printf("anti-ringing %-11s off %.3f..%.3f, on %.3f..%.3f, squeezed %.3f..%.3f  -> %s\n", name, lo, hi, loAr, hiAr, loSq,
+                    hiSq, failures == 0 ? "ok" : "FAILED");
+        return failures;
+    }
+
+    // Edge of the picture: outside it is black, so a white desktop shifted by half a pixel (and squeezed by a lens) fades
+    // to black over a pixel or two. Anti-ringing must keep that soft edge unchanged (counting only the pixels inside the
+    // picture would lift the edge to white).
+    int BorderTest(Gpu& gpu, const char* name, bool lanczos)
+    {
+        std::vector<float> texels(kWidth * kHeight * 4, 1.0f);
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = kWidth;
+        desc.Height = kHeight;
+        desc.MipLevels = desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_IMMUTABLE;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const D3D11_SUBRESOURCE_DATA init{ texels.data(), kWidth * 16, 0 };
+        ComPtr<ID3D11Texture2D> tex;
+        ComPtr<ID3D11ShaderResourceView> view;
+        if (FAILED(gpu.device->CreateTexture2D(&desc, &init, &tex)) || FAILED(gpu.device->CreateShaderResourceView(tex.Get(), nullptr, &view)))
+            return 1;
+        auto row = [&](const WarpParams& p, float antiRinging) {
+            WarpConstants k = MakeWarpConstants(p, kWidth, kHeight);
+            SetFilter(k, 0.0, 1.0, lanczos);
+            k.antiRinging = antiRinging;
+            gpu.pass.Draw(gpu.context.Get(), gpu.rtv.Get(), kWidth, kHeight, view.Get(), nullptr, nullptr, k);
+            gpu.context->CopyResource(gpu.staging.Get(), gpu.target.Get());
+            std::vector<float> values(kWidth, -1.0f);
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (SUCCEEDED(gpu.context->Map(gpu.staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+            {
+                const float* r = reinterpret_cast<const float*>(static_cast<const char*>(mapped.pData) + (kHeight / 2) * mapped.RowPitch);
+                for (unsigned x = 0; x < kWidth; ++x)
+                    values[x] = r[x * 4];
+                gpu.context->Unmap(gpu.staging.Get(), 0);
+            }
+            return values;
+        };
+        WarpParams squeezed = HalfPixelShift();
+        squeezed.anamorphicFactor = 1.25;
+        int failures = 0;
+        float worst = 0.0f;
+        for (const WarpParams& p : { HalfPixelShift(), squeezed })
+        {
+            const auto off = row(p, 0.0f), on = row(p, 1.0f);
+            int soft = 0;  // pixels of the fading edge
+            for (unsigned x = 0; x < kWidth; ++x)
+            {
+                // only the fading edge itself: next to it Lanczos dips slightly below white (ringing, removed)
+                if (off[x] > 0.1f && off[x] < 0.9f)
+                {
+                    worst = std::max(worst, std::abs(on[x] - off[x]));
+                    ++soft;
+                }
+            }
+            if (soft == 0)
+                ++failures;
+        }
+        if (worst > 1e-4f)
+            ++failures;
+        std::printf("border %-17s largest change by anti-ringing %.4f  -> %s\n", name, worst, failures == 0 ? "ok" : "FAILED");
+        return failures;
     }
 
     // Dithering of the 8-bit output with the brightness compensation: a flat dark gray scaled by an almost constant
@@ -701,6 +830,11 @@ int main()
     failures += Compare(gpu, "catmull-rom", combined, nullptr, 0.0f, 0.5f);
     failures += Compare(gpu, "mitchell", combined, nullptr, 1.0f / 3.0f, 1.0f / 3.0f);
     failures += Compare(gpu, "mitchell-anam", anamorphic, nullptr, 1.0f / 3.0f, 1.0f / 3.0f);
+    failures += Compare(gpu, "lanczos", combined, nullptr, 0.0f, 0.0f, true);
+    // stretched Lanczos kernel: radius 3 * 1.29 texels
+    failures += Compare(gpu, "lanczos-anam", anamorphic, nullptr, 0.0f, 0.0f, true, 1.0f, 4.0);
+    failures += Compare(gpu, "lanczos-box", combined, &letterbox, 0.0f, 0.0f, true);
+    failures += Compare(gpu, "no-antiring", combined, nullptr, 0.0f, 1.0f, false, 0.0f);
 
     // the test pattern is not squeezed: its red frame stays at the edge of the canvas
     {
@@ -730,6 +864,8 @@ int main()
 
     failures += AntiAliasingTest(gpu, 4.0 / 3.0);
     failures += AntiAliasingTest(gpu, 1.8);
+    failures += AntiAliasingTest(gpu, 4.0 / 3.0, true);
+    failures += AntiAliasingTest(gpu, 1.8, true);
     failures += CursorTest(gpu, false);
     failures += CursorTest(gpu, true);
     failures += OsdTest(gpu, false);
@@ -742,6 +878,11 @@ int main()
     failures += LinearLightTest(gpu);
     failures += HdrClampTest(gpu);
     failures += DitherTest(gpu);
+    failures += AntiRingingTest(gpu, "sharp", 0.0, 1.0, false);
+    failures += AntiRingingTest(gpu, "Catmull-Rom", 0.0, 0.5, false);
+    failures += AntiRingingTest(gpu, "Lanczos 3", 0.0, 0.0, true);
+    failures += BorderTest(gpu, "sharp", false);
+    failures += BorderTest(gpu, "Lanczos 3", true);
 
     // solid color mode used by the self test
     WarpConstants solid = MakeWarpConstants(identity, kWidth, kHeight);

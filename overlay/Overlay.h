@@ -71,8 +71,10 @@ public:
     void SetAntiAliasing(bool enabled) { m_antiAliasing = enabled; }
     // SDR: filter in linear light (the desktop texture is read through an _SRGB view).
     void SetLinearLight(bool enabled) { m_linearLight = enabled; }
-    // Cubic filter, Mitchell-Netravali B and C (0, 1 = sharp).
-    void SetFilter(float b, float c) { m_filterB = b; m_filterC = c; }
+    // Cubic filter, Mitchell-Netravali B and C (0, 1 = sharp), or Lanczos 3.
+    void SetFilter(float b, float c, bool lanczos) { m_filterB = b; m_filterC = c; m_filterLanczos = lanczos; }
+    // Clamp the filter result to the nearest source texels (no light/dark seams at hard edges).
+    void SetAntiRinging(bool enabled) { m_antiRinging = enabled; }
 
     // On-screen display (calibration), drawn into the desktop image before the warp. Empty = hidden.
     // position: 0 = center, 1 = top, 2 = bottom.
@@ -115,6 +117,8 @@ private:
     bool m_linearLight = true;
     float m_filterB = 0.0f;
     float m_filterC = 1.0f;
+    bool m_filterLanczos = false;
+    bool m_antiRinging = true;
     DXGI_FORMAT m_desktopFormat = DXGI_FORMAT_UNKNOWN;  // captured format (the texture itself is typeless in SDR)
     bool m_desktopViewLinear = false;                  // m_desktopView is _SRGB
 

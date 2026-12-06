@@ -80,6 +80,7 @@ const std::vector<FilterInfo>& GetFilterTable()
         { L"sharp", L"sharp", 0.0, 1.0 },                   // cubic convolution a = -1
         { L"catmullrom", L"Catmull-Rom", 0.0, 0.5 },
         { L"mitchell", L"Mitchell", 1.0 / 3.0, 1.0 / 3.0 },
+        { L"lanczos", L"Lanczos 3", 0.0, 0.0, true },
     };
     return table;
 }
@@ -260,7 +261,15 @@ bool LoadConfig(const std::wstring& path, Config& config, std::wstring& error)
             s.filter = static_cast<int>(it - filters.begin());
         else
         {
-            error = L"Invalid value for filter: " + v + L" (sharp, catmullrom or mitchell)";
+            error = L"Invalid value for filter: " + v + L" (sharp, catmullrom, mitchell or lanczos)";
+            return false;
+        }
+    }
+    if (auto v = ReadString(fullPath, kSettingsSection, L"antiRinging"); !v.empty())
+    {
+        if (!ParseSwitch(v, s.antiRinging))
+        {
+            error = L"Invalid value for antiRinging: " + v + L" (on or off)";
             return false;
         }
     }
@@ -312,13 +321,14 @@ bool SaveParams(const std::wstring& path, const WarpParams& params, std::wstring
     return true;
 }
 
-bool SaveImageSettings(const std::wstring& path, bool linearLight, int filter, std::wstring& error)
+bool SaveImageSettings(const std::wstring& path, bool linearLight, int filter, bool antiRinging, std::wstring& error)
 {
     const std::wstring fullPath = std::filesystem::absolute(path).wstring();
     const auto& filters = GetFilterTable();
     const wchar_t* name = filters[static_cast<size_t>(std::clamp(filter, 0, static_cast<int>(filters.size()) - 1))].name;
     if (!WritePrivateProfileStringW(kSettingsSection, L"linearLight", linearLight ? L"on" : L"off", fullPath.c_str()) ||
-        !WritePrivateProfileStringW(kSettingsSection, L"filter", name, fullPath.c_str()))
+        !WritePrivateProfileStringW(kSettingsSection, L"filter", name, fullPath.c_str()) ||
+        !WritePrivateProfileStringW(kSettingsSection, L"antiRinging", antiRinging ? L"on" : L"off", fullPath.c_str()))
     {
         error = L"Could not write: " + fullPath;
         return false;

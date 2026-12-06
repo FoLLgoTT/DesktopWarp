@@ -1,5 +1,7 @@
 // Warp shader, compiled at build time with fxc (see CMakeLists.txt) and embedded by WarpShader.cpp.
 // The warp is done at the native resolution of the display; the parameters come from a constant buffer.
+// Compiled twice: with LANCZOS defined the filter is Lanczos 3, otherwise the cubic one of filterInner/filterOuter.
+// Separate shaders keep the registers of the larger Lanczos kernel from slowing down the cubic one.
 
 #pragma warning(disable : 3571)  // pow(f, e) with possibly negative f: see the curved screen formula in PSMain
 
@@ -40,7 +42,8 @@ cbuffer WarpConstants : register(b0)
     float gridMarkers;      // 1 = show the grid points (calibration)
     float gridSelected;     // highlighted grid point, -1 = none
     float gridSizeF;        // grid points per row and column (3..9)
-    float2 padding2;
+    float filterRadius;     // 2 = cubic, 3 = Lanczos 3 (selects the shader variant on the CPU)
+    float antiRinging;      // 1 = clamp the result to the nearest source texels (no overshoot at hard edges)
     // cubic filter weights as polynomials in the distance d (d^3, d^2, d, 1), see SetFilter in WarpShader.cpp
     float4 filterInner;     // 0 <= d <= 1
     float4 filterOuter;     // 1 < d < 2
@@ -211,8 +214,9 @@ float3 Fetch(float2 coord)
 }
 
 // Cubic filter of the Mitchell-Netravali family (B, C), as polynomials computed on the CPU. B = 0, C = 1 is cubic
-// convolution with a = -1 ((a + 2) d^3 - (a + 3) d^2 + 1 and a d^3 - 5a d^2 + 8a d - 4a, the sharpest), B = 0, C = 0.5 is Catmull-Rom (less overshoot at hard edges), B = C = 1/3 is Mitchell (softer, almost no overshoot).
-float BicubicWeight(float d)
+// convolution with a = -1 ((a + 2) d^3 - (a + 3) d^2 + 1 and a d^3 - 5a d^2 + 8a d - 4a, the sharpest), B = 0, C = 0.5
+// is Catmull-Rom (less overshoot at hard edges), B = C = 1/3 is Mitchell (softer, almost no overshoot).
+float CubicWeight(float d)
 {
     d = abs(d);
 
@@ -225,58 +229,50 @@ float BicubicWeight(float d)
     return (filterInner.x * d + filterInner.y) * d * d + filterInner.w;
 }
 
-// 4x4 texels around the position, weights computed per axis. floor() picks the right texels also for negative
-// coordinates.
-float3 Bicubic(float2 uv, float2 InvResolution)
+// Lanczos 3: sinc(d) sinc(d / 3), |d| < 3. Sharper than the cubic filters, more ringing (best with antiRinging).
+float LanczosWeight(float d)
 {
-    float2 pos = uv / InvResolution - 0.5;
-    float2 first = floor(pos) - 1.0; // top left texel of the 4x4 block
-    float2 f = pos - floor(pos);     // position between the two inner texels, 0..1
-    float wx[4], wy[4];
-    float3 col = float3(0, 0, 0);
-
-    [unroll] for (int i = 0; i < 4; i++)
-    {
-        wx[i] = BicubicWeight(float(i - 1) - f.x);
-        wy[i] = BicubicWeight(float(i - 1) - f.y);
-    }
-
-    [unroll] for (int y = 0; y < 4; y++)
-    {
-        [unroll] for (int x = 0; x < 4; x++)
-        {
-            float2 coord = (first + float2(x, y) + 0.5) * InvResolution;
-
-            if (coord.x >= 0.0 && coord.x <= 1.0 && coord.y >= 0.0 && coord.y <= 1.0) // ignore pixels outside the picture
-                col += wx[x] * wy[y] * Fetch(coord);
-        }
-    }
-
-    return col / ((wx[0] + wx[1] + wx[2] + wx[3]) * (wy[0] + wy[1] + wy[2] + wy[3]));
+    float x = 3.14159265 * abs(d);
+    return x < 1e-4 ? 1.0 : (x < 3.0 * 3.14159265 ? 3.0 * sin(x) * sin(x / 3.0) / (x * x) : 0.0);
 }
 
-// Anti-aliasing where the warp shrinks the image (e.g. anamorphic squeeze, barrel correction): the same kernel,
-// stretched by scale (source texels per output pixel, > 1) so that it covers the whole footprint of the output pixel
-// instead of skipping texels. scale = 1 gives exactly the 4x4 filter above.
+float Weight(float d, bool lanczos)
+{
+    return lanczos ? LanczosWeight(d) : CubicWeight(d);
+}
 
-// Fixed size, unrolled: nx/ny = 4 for scale 1 (texels -1..+2 around pos), 6 for scale <= 1.5 (-2..+3, |d| < 3).
-// Only called with constant nx/ny, so the compiler unrolls the loops completely.
-float3 BicubicFixed(float2 uv, float2 scale, int nx, int ny)
+// Separable filter at uv. scale = source texels per output pixel (1 = plain interpolation, > 1 where the warp shrinks
+// the image: the kernel is stretched so that it covers the whole footprint of the output pixel instead of skipping
+// texels). Anti-ringing clamps the result to the texels within one kernel unit (|d| <= scale: the 2x2 nearest ones
+// for scale 1), so the negative lobes cannot overshoot at hard edges; inside smooth areas it changes nothing.
+
+// Fixed size, unrolled: nx/ny texels per axis (|d| < nx / 2), only called with constants nx, ny, lanczos, so the
+// compiler unrolls the loops completely and drops the unused kernel.
+// Cubic: 4 for scale 1 (texels -1..+2 around pos), 6 for scale <= 1.5 (-2..+3, |d| < 3). Lanczos: 6 for scale 1.
+// unscaled (scale = 1): the texels for anti-ringing are the middle 2x2, known at compile time. An axis with 4 texels is
+// always unscaled; with 6 (cubic, scale <= 1.5) only texels 1..4 can be within |d| <= scale (checked per pixel).
+float3 FilterFixed(float2 uv, float2 scale, int nx, int ny, bool lanczos, bool unscaled)
 {
     float2 pos = uv * size - 0.5;
     float2 first = floor(pos) - float2(nx / 2 - 1, ny / 2 - 1);
     float wx[6], wy[6];
+    bool innerX[6], innerY[6];
     float sumX = 0.0, sumY = 0.0;
     float3 col = float3(0, 0, 0);
+    float3 lo = float3(1e30, 1e30, 1e30), hi = -lo;
 
     [unroll] for (int i = 0; i < nx; i++)
     {
-        wx[i] = BicubicWeight((first.x + i - pos.x) / scale.x);
+        float d = first.x + i - pos.x;
+        wx[i] = Weight(d / scale.x, lanczos);
+        innerX[i] = (unscaled || nx == 4) ? (i == nx / 2 - 1 || i == nx / 2) : (i >= 1 && i <= 4 && abs(d) <= scale.x);
         sumX += wx[i];
     }
     [unroll] for (int j = 0; j < ny; j++)
     {
-        wy[j] = BicubicWeight((first.y + j - pos.y) / scale.y);
+        float d = first.y + j - pos.y;
+        wy[j] = Weight(d / scale.y, lanczos);
+        innerY[j] = (unscaled || ny == 4) ? (j == ny / 2 - 1 || j == ny / 2) : (j >= 1 && j <= 4 && abs(d) <= scale.y);
         sumY += wy[j];
     }
 
@@ -285,39 +281,76 @@ float3 BicubicFixed(float2 uv, float2 scale, int nx, int ny)
         [unroll] for (int x = 0; x < nx; x++)
         {
             float2 coord = (first + float2(x, y) + 0.5) * invSize;
-            if (coord.x >= 0.0 && coord.x <= 1.0 && coord.y >= 0.0 && coord.y <= 1.0) // ignore pixels outside the picture
-                col += wx[x] * wy[y] * Fetch(coord);
+            // pixels outside the picture are black: skipped in the sum, but part of the anti-ringing range, otherwise
+            // it would lift the soft edge of the picture back up to its content (a jagged border)
+            float3 c = float3(0, 0, 0);
+            if (coord.x >= 0.0 && coord.x <= 1.0 && coord.y >= 0.0 && coord.y <= 1.0)
+            {
+                c = Fetch(coord);
+                col += wx[x] * wy[y] * c;
+            }
+            if (innerX[x] && innerY[y])
+            {
+                lo = min(lo, c);
+                hi = max(hi, c);
+            }
         }
     }
 
-    return col / (sumX * sumY);
+    col /= sumX * sumY;
+    return antiRinging > 0.5 ? clamp(col, lo, hi) : col;
 }
 
-// Any size (scale up to 3, at most 12x12 texels), dynamic loops.
-float3 BicubicWide(float2 uv, float2 scale)
+// Any size (cubic: scale up to 3, at most 12x12 texels; Lanczos: 18x18), dynamic loops. radius = kernel radius.
+float3 FilterWide(float2 uv, float2 scale, float radius, bool lanczos)
 {
     float2 pos = uv * size - 0.5;
-    int2 first = int2(floor(pos - 2.0 * scale)) + 1;  // texels with |d| < 2 * scale
-    int2 last = int2(ceil(pos + 2.0 * scale)) - 1;
+    int2 first = int2(floor(pos - radius * scale)) + 1;  // texels with |d| < radius * scale
+    int2 last = int2(ceil(pos + radius * scale)) - 1;
+    int2 inner0 = int2(ceil(pos - scale)), inner1 = int2(floor(pos + scale));  // anti-ringing range, |d| <= scale
     float3 col = float3(0, 0, 0);
+    float3 lo = float3(1e30, 1e30, 1e30), hi = -lo;
     float sumX = 0.0, sumY = 0.0;
 
     [loop] for (int i = first.x; i <= last.x; i++)
-        sumX += BicubicWeight((float(i) - pos.x) / scale.x);
+        sumX += Weight((float(i) - pos.x) / scale.x, lanczos);
 
     [loop] for (int y = first.y; y <= last.y; y++)
     {
-        float wy = BicubicWeight((float(y) - pos.y) / scale.y);
+        float wy = Weight((float(y) - pos.y) / scale.y, lanczos);
         sumY += wy;
-        [loop] for (int x = first.x; x <= last.x; x++)
+        // only the middle rows (|d| <= scale) pay for the anti-ringing range
+        [branch] if (y >= inner0.y && y <= inner1.y)
         {
-            float2 coord = (float2(x, y) + 0.5) * invSize;
-            if (coord.x >= 0.0 && coord.x <= 1.0 && coord.y >= 0.0 && coord.y <= 1.0) // ignore pixels outside the picture
-                col += BicubicWeight((float(x) - pos.x) / scale.x) * wy * Fetch(coord);
+            [loop] for (int x = first.x; x <= last.x; x++)
+            {
+                float2 coord = (float2(x, y) + 0.5) * invSize;
+                float3 c = float3(0, 0, 0);  // outside the picture: black, see FilterFixed
+                if (coord.x >= 0.0 && coord.x <= 1.0 && coord.y >= 0.0 && coord.y <= 1.0)
+                {
+                    c = Fetch(coord);
+                    col += Weight((float(x) - pos.x) / scale.x, lanczos) * wy * c;
+                }
+                if (x >= inner0.x && x <= inner1.x)
+                {
+                    lo = min(lo, c);
+                    hi = max(hi, c);
+                }
+            }
+        }
+        else
+        {
+            [loop] for (int x = first.x; x <= last.x; x++)
+            {
+                float2 coord = (float2(x, y) + 0.5) * invSize;
+                if (coord.x >= 0.0 && coord.x <= 1.0 && coord.y >= 0.0 && coord.y <= 1.0) // ignore pixels outside the picture
+                    col += Weight((float(x) - pos.x) / scale.x, lanczos) * wy * Fetch(coord);
+            }
         }
     }
 
-    return col / (sumX * sumY);
+    col /= sumX * sumY;
+    return antiRinging > 0.5 ? clamp(col, lo, hi) : col;
 }
 
 float4 PSMain(VSOut input) : SV_Target
@@ -393,16 +426,24 @@ float4 PSMain(VSOut input) : SV_Target
 
     float3 result;
     bool2 wide = scale > 1.0;
+#ifdef LANCZOS
+    // the stretched kernel needs up to 10 texels per axis already at scale 1.5: dynamic loops
     [branch] if (antiAliasing < 0.5 || !any(wide))
-        result = Bicubic(uv, invSize);
-    else if (any(scale > 1.5))
-        result = BicubicWide(uv, scale);
-    else if (all(wide))
-        result = BicubicFixed(uv, scale, 6, 6);
-    else if (wide.x)
-        result = BicubicFixed(uv, scale, 6, 4);
+        result = FilterFixed(uv, 1.0, 6, 6, true, true);
     else
-        result = BicubicFixed(uv, scale, 4, 6);
+        result = FilterWide(uv, scale, 3.0, true);
+#else
+    [branch] if (antiAliasing < 0.5 || !any(wide))
+        result = FilterFixed(uv, 1.0, 4, 4, false, true);
+    else if (any(scale > 1.5))
+        result = FilterWide(uv, scale, 2.0, false);
+    else if (all(wide))
+        result = FilterFixed(uv, scale, 6, 6, false, false);
+    else if (wide.x)
+        result = FilterFixed(uv, scale, 6, 4, false, false);
+    else
+        result = FilterFixed(uv, scale, 4, 6, false, false);
+#endif
 
     // brightness compensation for screens that are darker at the edges: the center is dimmed instead of brightening
     // the edges, so nothing clips (the corners keep their brightness)
@@ -436,8 +477,8 @@ float4 PSMain(VSOut input) : SV_Target
 
     [branch] if (hdr > 0.5)
     {
-        // The cubic filter overshoots at hard edges. Negative scRGB values are colors outside of sRGB, not black:
-        // they would show as colored fringes.
+        // The filter overshoots at hard edges (without anti-ringing). Negative scRGB values are colors outside of
+        // sRGB, not black: they would show as colored fringes.
         result = max(result, 0.0);
     }
     else
