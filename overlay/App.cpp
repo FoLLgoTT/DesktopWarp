@@ -319,12 +319,13 @@ namespace
             // (saving from the calibration writes the same values, so that case reloads normally).
             keptCalibration = fileChanged && m_calibration &&
                               (!SameParams(config.params, m_state.params) || config.settings.linearLight != m_state.linearLight ||
-                               config.settings.filter != m_state.filter);
+                               config.settings.filter != m_state.filter || config.settings.antiRinging != m_state.antiRinging);
             if (!keptCalibration)
             {
                 m_state.params = config.params;
                 m_state.linearLight = config.settings.linearLight;
                 m_state.filter = config.settings.filter;
+                m_state.antiRinging = config.settings.antiRinging;
             }
             ++m_state.version;
         }
@@ -836,6 +837,7 @@ namespace
             int osdPosition;
             bool linearLight;
             int filter;
+            bool antiRinging;
             {
                 std::lock_guard lock(m_state.mutex);
                 params = m_state.params;
@@ -848,6 +850,7 @@ namespace
                 osdPosition = m_state.osdPosition;
                 linearLight = m_state.linearLight;
                 filter = m_state.filter;
+                antiRinging = m_state.antiRinging;
             }
             if (enabled != m_shownEnabled)
             {
@@ -897,7 +900,8 @@ namespace
             m_overlay->SetAntiAliasing(m_antiAliasing);
             m_overlay->SetLinearLight(linearLight);
             const FilterInfo& filterInfo = GetFilterTable()[static_cast<size_t>(std::clamp(filter, 0, static_cast<int>(GetFilterTable().size()) - 1))];
-            m_overlay->SetFilter(static_cast<float>(filterInfo.b), static_cast<float>(filterInfo.c));
+            m_overlay->SetFilter(static_cast<float>(filterInfo.b), static_cast<float>(filterInfo.c), filterInfo.lanczos);
+            m_overlay->SetAntiRinging(antiRinging);
             m_overlay->SetOsd(osd, osdPosition);
             if (m_calibration)
             {

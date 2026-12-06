@@ -33,16 +33,17 @@ find_program(FXC_EXECUTABLE fxc HINTS "$ENV{WindowsSdkVerBinPath}x64" ${_sdkBinD
 set(WARP_HLSL "${CMAKE_CURRENT_SOURCE_DIR}/overlay/Warp.hlsl")
 set(WARP_SHADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 add_custom_command(
-	OUTPUT "${WARP_SHADER_DIR}/WarpVS.h" "${WARP_SHADER_DIR}/WarpPS.h"
+	OUTPUT "${WARP_SHADER_DIR}/WarpVS.h" "${WARP_SHADER_DIR}/WarpPS.h" "${WARP_SHADER_DIR}/WarpPSLanczos.h"
 	COMMAND ${CMAKE_COMMAND} -E make_directory "${WARP_SHADER_DIR}"
 	COMMAND "${FXC_EXECUTABLE}" /nologo /T vs_5_0 /E VSMain /O3 /Vn kWarpVS /Fh "${WARP_SHADER_DIR}/WarpVS.h" "${WARP_HLSL}"
 	COMMAND "${FXC_EXECUTABLE}" /nologo /T ps_5_0 /E PSMain /O3 /Vn kWarpPS /Fh "${WARP_SHADER_DIR}/WarpPS.h" "${WARP_HLSL}"
+	COMMAND "${FXC_EXECUTABLE}" /nologo /T ps_5_0 /E PSMain /O3 /D LANCZOS=1 /Vn kWarpPSLanczos /Fh "${WARP_SHADER_DIR}/WarpPSLanczos.h" "${WARP_HLSL}"
 	DEPENDS "${WARP_HLSL}"
 	COMMENT "Compiling Warp.hlsl"
 	VERBATIM)
 set_source_files_properties(overlay/Warp.hlsl PROPERTIES HEADER_FILE_ONLY TRUE)  # not compiled by the Visual Studio generator
 add_library(warpshader STATIC overlay/WarpShader.cpp overlay/WarpShader.h overlay/Warp.hlsl
-	"${WARP_SHADER_DIR}/WarpVS.h" "${WARP_SHADER_DIR}/WarpPS.h")
+	"${WARP_SHADER_DIR}/WarpVS.h" "${WARP_SHADER_DIR}/WarpPS.h" "${WARP_SHADER_DIR}/WarpPSLanczos.h")
 target_include_directories(warpshader PUBLIC overlay PRIVATE "${WARP_SHADER_DIR}")
 target_link_libraries(warpshader PUBLIC warpcore d3d11)
 

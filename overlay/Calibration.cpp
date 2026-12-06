@@ -220,7 +220,7 @@ void Calibration::PushUndo(int target)
     {
         if (m_undo.size() >= kMaxUndo)
             m_undo.erase(m_undo.begin());
-        m_undo.push_back({ m_state.params, m_state.linearLight, m_state.filter });
+        m_undo.push_back({ m_state.params, m_state.linearLight, m_state.filter, m_state.antiRinging });
     }
     m_undoTarget = target;
     m_undoTime = now;
@@ -228,7 +228,7 @@ void Calibration::PushUndo(int target)
 
 size_t Calibration::RowCount() const
 {
-    return GetParamTable().size() + 2;
+    return GetParamTable().size() + 3;
 }
 
 void Calibration::MoveGridPoint(int index, double dx, double dy)
@@ -316,6 +316,12 @@ void Calibration::HandleKey(DWORD vk, bool shift, bool ctrl)
                 m_state.filter = (m_state.filter + (vk == VK_LEFT ? count - 1 : 1)) % count;
                 ++m_state.version;
             }
+            else if (m_selected == table.size() + 2)
+            {
+                PushUndo(static_cast<int>(m_selected));
+                m_state.antiRinging = !m_state.antiRinging;
+                ++m_state.version;
+            }
             else
             {
                 const ParamInfo& info = table[m_selected];
@@ -368,6 +374,10 @@ void Calibration::HandleKey(DWORD vk, bool shift, bool ctrl)
             {
                 m_state.filter = Settings{}.filter;
             }
+            else if (m_selected == table.size() + 2)
+            {
+                m_state.antiRinging = Settings{}.antiRinging;
+            }
             else
             {
                 m_state.params.*table[m_selected].member = table[m_selected].defaultValue;
@@ -381,6 +391,7 @@ void Calibration::HandleKey(DWORD vk, bool shift, bool ctrl)
             m_state.params = WarpParams{};
             m_state.linearLight = Settings{}.linearLight;
             m_state.filter = Settings{}.filter;
+            m_state.antiRinging = Settings{}.antiRinging;
             ++m_state.version;
             break;
         case 'Z':
@@ -393,6 +404,7 @@ void Calibration::HandleKey(DWORD vk, bool shift, bool ctrl)
                 m_state.params = m_undo.back().params;
                 m_state.linearLight = m_undo.back().linearLight;
                 m_state.filter = m_undo.back().filter;
+                m_state.antiRinging = m_undo.back().antiRinging;
                 m_undo.pop_back();
                 m_undoTarget = -1000;
                 ++m_state.version;
@@ -414,7 +426,7 @@ void Calibration::HandleKey(DWORD vk, bool shift, bool ctrl)
         {
             std::wstring error;
             const bool saved = SaveParams(m_configPath, m_state.params, error) &&
-                               SaveImageSettings(m_configPath, m_state.linearLight, m_state.filter, error);
+                               SaveImageSettings(m_configPath, m_state.linearLight, m_state.filter, m_state.antiRinging, error);
             m_message = saved ? L"Saved to " + m_configPath : error;
             break;
         }
@@ -589,6 +601,9 @@ void Calibration::UpdateOsd()
         const int filter = std::clamp(m_state.filter, 0, static_cast<int>(filters.size()) - 1);
         addParam(L"Filter", filters[static_cast<size_t>(filter)].label, filter, 0.0, static_cast<double>(filters.size() - 1), Settings{}.filter,
                  m_selected == table.size() + 1);
+        const bool blurring = filters[static_cast<size_t>(filter)].b != 0.0;  // Mitchell: never overshoots, no effect
+        addParam(L"Anti-ringing", m_state.antiRinging ? (blurring ? L"on (no effect with Mitchell)" : L"on") : L"off",
+                 m_state.antiRinging ? 1.0 : 0.0, 0.0, 1.0, Settings{}.antiRinging ? 1.0 : 0.0, m_selected == table.size() + 2);
     }
     add(Kind::Gap);
 

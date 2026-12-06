@@ -25,7 +25,9 @@ struct WarpConstants
     float osdMinX, osdMinY, osdMaxX, osdMaxY;    // on-screen display area in source texels
     float osdEnabled, edgeBrightnessX, edgeBrightnessY, gridEnabled;
     float crosshairX, crosshairY, crosshairEnabled, gridMarkers;  // crosshair through this source texel; grid point markers
-    float gridSelected, gridSize, padding2, padding3;            // highlighted grid point (index, -1 = none), points per row
+    float gridSelected, gridSize;                                // highlighted grid point (index, -1 = none), points per row
+    float filterRadius;                                          // 2 = cubic (filterInner/Outer), 3 = Lanczos 3; SetFilter
+    float antiRinging;                                           // 1 = clamp to the nearest source texels (no overshoot)
     float filterInner[4], filterOuter[4];                        // cubic filter polynomials, set with SetFilter
     float grid[WarpParams::kMaxGridSize * WarpParams::kMaxGridSize][4];  // offset x, y in canvas units, unused, unused
 };
@@ -43,8 +45,8 @@ enum TestPatternKind : int
 static_assert(sizeof(WarpConstants) % 16 == 0);
 
 // Cubic filter of the Mitchell-Netravali family: B = 0, C = 1 sharp (cubic convolution a = -1, the default of
-// MakeWarpConstants), 0, 0.5 Catmull-Rom, 1/3, 1/3 Mitchell.
-void SetFilter(WarpConstants& constants, double b, double c);
+// MakeWarpConstants), 0, 0.5 Catmull-Rom, 1/3, 1/3 Mitchell. lanczos: Lanczos 3 instead (b and c unused).
+void SetFilter(WarpConstants& constants, double b, double c, bool lanczos = false);
 
 // Canvas = desktop unless SetCanvas is called.
 WarpConstants MakeWarpConstants(const WarpParams& params, unsigned width, unsigned height);
@@ -66,6 +68,7 @@ public:
 private:
     Microsoft::WRL::ComPtr<ID3D11VertexShader> m_vs;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> m_ps;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> m_psLanczos;  // filter=lanczos
     Microsoft::WRL::ComPtr<ID3D11Buffer> m_constants;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> m_sampler;
 };

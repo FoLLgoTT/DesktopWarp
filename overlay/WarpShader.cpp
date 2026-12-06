@@ -11,6 +11,7 @@ namespace
     // takes several seconds because of the unrolled filter variants.
 #include "WarpVS.h"
 #include "WarpPS.h"
+#include "WarpPSLanczos.h"
 }
 
 WarpConstants MakeWarpConstants(const WarpParams& p, unsigned width, unsigned height)
@@ -37,6 +38,7 @@ WarpConstants MakeWarpConstants(const WarpParams& p, unsigned width, unsigned he
     c.sdrWhite = 1.0f;
     c.antiAliasing = 1.0f;
     SetFilter(c, 0.0, 1.0);  // filter=sharp
+    c.antiRinging = 1.0f;
     c.edgeBrightnessX = static_cast<float>(p.edgeBrightnessX);
     c.edgeBrightnessY = static_cast<float>(p.edgeBrightnessY);
     c.gridEnabled = HasGrid(p) ? 1.0f : 0.0f;
@@ -50,8 +52,9 @@ WarpConstants MakeWarpConstants(const WarpParams& p, unsigned width, unsigned he
     return c;
 }
 
-void SetFilter(WarpConstants& c, double b, double cc)
+void SetFilter(WarpConstants& c, double b, double cc, bool lanczos)
 {
+    c.filterRadius = lanczos ? 3.0f : 2.0f;
     // Mitchell-Netravali: 6 k(d) = (12 - 9B - 6C) d^3 + (-18 + 12B + 6C) d^2 + (6 - 2B)                for d <= 1
     //                            (-B - 6C) d^3 + (6B + 30C) d^2 + (-12B - 48C) d + (8B + 24C)      for 1 < d < 2
     const double inner[4] = { 12 - 9 * b - 6 * cc, -18 + 12 * b + 6 * cc, 0, 6 - 2 * b };
@@ -76,7 +79,8 @@ void SetCanvas(WarpConstants& c, const Canvas& canvas)
 bool WarpPass::Init(ID3D11Device* device, std::wstring& error)
 {
     if (FAILED(device->CreateVertexShader(kWarpVS, sizeof(kWarpVS), nullptr, &m_vs)) ||
-        FAILED(device->CreatePixelShader(kWarpPS, sizeof(kWarpPS), nullptr, &m_ps)))
+        FAILED(device->CreatePixelShader(kWarpPS, sizeof(kWarpPS), nullptr, &m_ps)) ||
+        FAILED(device->CreatePixelShader(kWarpPSLanczos, sizeof(kWarpPSLanczos), nullptr, &m_psLanczos)))
     {
         error = L"Could not create the shaders.";
         return false;
@@ -124,7 +128,7 @@ void WarpPass::Draw(ID3D11DeviceContext* context, ID3D11RenderTargetView* target
     context->IASetInputLayout(nullptr);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context->VSSetShader(m_vs.Get(), nullptr, 0);
-    context->PSSetShader(m_ps.Get(), nullptr, 0);
+    context->PSSetShader(constants.filterRadius > 2.5f ? m_psLanczos.Get() : m_ps.Get(), nullptr, 0);
     context->PSSetConstantBuffers(0, 1, m_constants.GetAddressOf());
     context->PSSetSamplers(0, 1, m_sampler.GetAddressOf());
     context->PSSetShaderResources(0, 4, views);

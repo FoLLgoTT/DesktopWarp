@@ -69,15 +69,16 @@ version. If the overlay starts before the display is ready, it retries automatic
 The calibration (`--calibrate`, hotkey or tray menu) shows an on-screen display directly in the overlay. It is drawn
 into the desktop image before the warp, so it appears on the screen exactly like the desktop and stays readable while you
 correct the geometry. Each parameter is shown as a bar over its usual range, filled from the default value (marked) to
-the current one. Below the geometry, **Linear light** (on/off) and **Filter** (sharp, Catmull-Rom, Mitchell) set the
-image quality (see [Image quality](#image-quality)); S saves them as `linearLight` and `filter` in `[Settings]`. Every
+the current one. Below the geometry, **Linear light** (on/off), **Filter** (sharp, Catmull-Rom, Mitchell, Lanczos 3)
+and **Anti-ringing** (on/off) set the image quality (see [Image quality](#image-quality)); S saves them as
+`linearLight`, `filter` and `antiRinging` in `[Settings]`. Every
 change is applied immediately:
 
 | Key | Function |
 |---|---|
 | Up/Down | select parameter |
-| Left/Right | change value (Shift = finer, Ctrl = coarser), switch linear light, next/previous filter |
-| R / 0 | reset the parameter / all parameters, the grid, linear light and the filter |
+| Left/Right | change value (Shift = finer, Ctrl = coarser), switch linear light or anti-ringing, next/previous filter |
+| R / 0 | reset the parameter / all parameters, the grid, linear light, the filter and anti-ringing |
 | Ctrl+Z | undo (repeated changes of the same value count as one step) |
 | G | grid mode on/off (see below) |
 | T | next test pattern: geometry, convergence (fine 1-pixel grid), white, 50 % gray, off |
@@ -196,7 +197,7 @@ instead, which Windows delivers tone mapped (changing it rebuilds the overlay).
 
 ## Image quality
 
-The image is resampled with a bicubic filter (4x4 source pixels). Where the warp shrinks the image, for example with the
+The image is resampled with a bicubic filter (4x4 source pixels) or Lanczos 3 (6x6). Where the warp shrinks the image, for example with the
 anamorphic squeeze (1.33 source pixels per output pixel) or a barrel correction, a fixed 4x4 filter would skip
 source pixels: fine text and patterns would flicker and show moiré. With `[Settings] antiAliasing=on` (default) the
 filter is widened in these areas by the local shrink factor (per axis, up to 3) so that it covers every source pixel.
@@ -209,14 +210,18 @@ Further settings in `[Settings]`:
 | Setting | Effect |
 |---|---|
 | `linearLight=on` (default) | SDR is filtered in linear light: the desktop is read through an sRGB view (the GPU converts for free) and encoded again at the end. Between two pixels a thin bright line or text keeps its brightness instead of getting darker and thinner, and colored edges get no dark fringes; where the warp shrinks the image (anamorphic squeeze), fine patterns keep their average brightness. Aliasing on fine detail is slightly weaker. In exchange, thin dark lines on a bright background (dark text in light mode) get a little lighter. `off` filters the sRGB values directly: bright and dark details are softened about equally. HDR is always linear. |
-| `filter=sharp` (default) | Cubic convolution with a = -1: the sharpest, with light and dark seams next to hard edges. `catmullrom` overshoots about half as much, `mitchell` is softer and has almost no seams. |
+| `filter=sharp` (default) | Cubic convolution with a = -1: the sharpest cubic filter. `catmullrom` overshoots about half as much, `mitchell` is softer and has no seams even without anti-ringing. `lanczos` (Lanczos 3, 6x6 source pixels) is sharper still and keeps fine detail best, at more than twice the cost (see below). |
+| `antiRinging=on` (default) | The sharp filters overshoot next to hard edges and draw light and dark seams along them. Anti-ringing limits each pixel to the range of the nearest source pixels (2x2, or the pixels under the widened filter where the image is shrunk): the seams disappear, edges stay just as steep and smooth areas are unchanged. No effect with `mitchell`, which does not overshoot. `off` keeps the overshoot. |
 
 - With the brightness compensation (`edgeBrightnessX/Y`) the 8-bit SDR output is dithered with noise below half a
   step, so dark gradients show no bands. Values that lie exactly on a step, such as black, stay unchanged.
-- In HDR, values below zero (overshoot of the filter at hard edges) are cut off: in scRGB they would be colors outside
-  of sRGB and show as colored fringes.
-- Cost at 3840x2160 on an RTX 3060 Ti: `linearLight=on` about 0.02 to 0.04 ms per frame, the choice of `filter` none.
-  With `linearLight=on` the OSD and the mouse pointer are blended in linear light, as in HDR.
+- In HDR, values below zero (overshoot of the filter at hard edges with `antiRinging=off`) are cut off: in scRGB they
+  would be colors outside of sRGB and show as colored fringes.
+- With `linearLight=on` the OSD and the mouse pointer are blended in linear light, as in HDR.
+- Cost at 3840x2160 on an RTX 3060 Ti, per frame: the default settings about 1.4 ms with a curved screen, 1.8 ms
+  with an anamorphic lens 1.33 and 2.3 ms at 2.0. Of this, `linearLight=on` and `antiRinging=on` together take about
+  0.05 to 0.1 ms (0.25 ms at a shrink above 1.5); `catmullrom` and `mitchell` cost the same as `sharp`. `lanczos`
+  takes about 3.4 ms with a curved screen and 4 to 4.8 ms with a lens.
 
 GPU time per frame at 3840x2160 on an RTX 3060 Ti (rendering only happens when the image changes):
 
@@ -305,7 +310,8 @@ Tests:
   coordinates. It checks the mapping against the CPU formula, the black border, canvas letterboxing/pillarboxing,
   the anti-aliasing filter, the grid correction (3 x 3 to 9 x 9), the test patterns, the edge brightness, the
   crosshair and grid markers, the mouse pointer and OSD compositing in SDR, SDR linear light and HDR, the cubic filter
-  variants, the exact 8-bit round trip and the brightness of thin lines in linear light, the HDR clamp and the dithering.
+  variants and Lanczos 3 (also widened), anti-ringing, the exact 8-bit round trip and the brightness of thin lines in
+  linear light, the HDR clamp and the dithering.
 
 With Ninja, the compiler always runs with English messages (`VSLANG=1033`): Ninja finds the header dependencies in
 the `/showIncludes` output, whose wording depends on the Visual Studio language.

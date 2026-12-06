@@ -757,7 +757,9 @@ Overlay::Status Overlay::Tick(const WarpParams& params, const OverlayView& view,
     c.antiAliasing = m_antiAliasing ? 1.0f : 0.0f;
     c.linearLight = (!m_hdr && m_desktopViewLinear) ? 1.0f : 0.0f;  // must match the view of the desktop texture
     c.dither = m_hdr ? 0.0f : 1.0f;
-    ::SetFilter(c, m_filterB, m_filterC);
+    ::SetFilter(c, m_filterB, m_filterC, m_filterLanczos);
+    // Only for interpolating kernels (B = 0): a blurring one (Mitchell) lies outside the nearest texels by design.
+    c.antiRinging = (m_antiRinging && m_filterB == 0.0f) ? 1.0f : 0.0f;
     if (m_osdVisible)
     {
         // centered horizontally; vertically centered, near the top or near the bottom of the desktop
