@@ -21,7 +21,7 @@ add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/W4> $<$<COMPILE_LANGUAGE:CXX>:/ut
 add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 
 # Shared: warp formula (CPU port) and INI handling
-add_library(warpcore STATIC src/WarpMath.cpp src/WarpMath.h src/Config.cpp src/Config.h)
+add_library(warpcore STATIC src/WarpMath.cpp src/WarpMath.h src/Config.cpp src/Config.h src/CubeLut.cpp src/CubeLut.h)
 target_include_directories(warpcore PUBLIC src)
 
 # D3D11 warp shader

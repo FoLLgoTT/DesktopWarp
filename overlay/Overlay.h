@@ -7,6 +7,7 @@
 #include <dcomp.h>
 #include <dxgi1_2.h>
 
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -75,6 +76,14 @@ public:
     void SetFilter(float b, float c, bool lanczos) { m_filterB = b; m_filterC = c; m_filterLanczos = lanczos; }
     // Clamp the filter result to the nearest source texels (no light/dark seams at hard edges).
     void SetAntiRinging(bool enabled) { m_antiRinging = enabled; }
+    // 3D LUTs for SDR and HDR output (null = none), uploaded when they change; the one of the current output mode is
+    // applied. active: not switched off or paused.
+    void SetLuts(const std::shared_ptr<const Lut3D>& sdr, const std::shared_ptr<const Lut3D>& hdr, bool active);
+    // LUT for the output: 0 = SDR, 1 = HDR, -1 = none (HDR display captured tone mapped to 8 bit: the SDR LUT was
+    // measured in SDR mode, the HDR LUT needs the PQ signal)
+    int LutIndex() const { return m_hdr ? 1 : (m_hdrDesktop ? -1 : 0); }
+    bool LutApplied() const { const int i = LutIndex(); return i >= 0 && m_lutViews[i] && m_lutActive; }
+    bool LutUploadFailed() const { const int i = LutIndex(); return i >= 0 && m_luts[i] && !m_lutViews[i]; }
 
     // On-screen display (calibration), drawn into the desktop image before the warp. Empty = hidden.
     // position: 0 = center, 1 = top, 2 = bottom.
@@ -119,6 +128,10 @@ private:
     float m_filterC = 1.0f;
     bool m_filterLanczos = false;
     bool m_antiRinging = true;
+    std::shared_ptr<const Lut3D> m_luts[2];                           // SDR, HDR
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_lutViews[2];
+    ID3D11ShaderResourceView* CurrentLutView() const { return LutApplied() ? m_lutViews[LutIndex()].Get() : nullptr; }
+    bool m_lutActive = false;
     DXGI_FORMAT m_desktopFormat = DXGI_FORMAT_UNKNOWN;  // captured format (the texture itself is typeless in SDR)
     bool m_desktopViewLinear = false;                  // m_desktopView is _SRGB
 

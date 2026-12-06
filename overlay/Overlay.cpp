@@ -678,11 +678,30 @@ void Overlay::KeepTopmost(bool force)
     SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
 }
 
+void Overlay::SetLuts(const std::shared_ptr<const Lut3D>& sdr, const std::shared_ptr<const Lut3D>& hdr, bool active)
+{
+    m_lutActive = active;
+    if (!m_device)
+        return;
+    const std::shared_ptr<const Lut3D>* luts[2] = { &sdr, &hdr };
+    for (int i = 0; i < 2; ++i)
+    {
+        if (*luts[i] == m_luts[i])
+            continue;
+        m_luts[i] = *luts[i];
+        m_lutViews[i].Reset();
+        std::wstring error;
+        if (m_luts[i] && !CreateLutTexture(m_device.Get(), *m_luts[i], m_lutViews[i], error))
+            Log(std::wstring(i == 0 ? L"SDR" : L"HDR") + L" 3D LUT: " + error);
+    }
+}
+
 Overlay::Status Overlay::RenderAndPresent(const WarpConstants& constants, std::wstring& error)
 {
     const bool cursor = constants.cursorEnabled > 0.5f && m_cursor;
     m_pass.Draw(m_context.Get(), m_target.Get(), m_width, m_height, m_desktopView.Get(), cursor ? m_cursor->color.Get() : nullptr,
-                cursor ? m_cursor->factor.Get() : nullptr, constants, constants.osdEnabled > 0.5f ? m_osd.View() : nullptr);
+                cursor ? m_cursor->factor.Get() : nullptr, constants, constants.osdEnabled > 0.5f ? m_osd.View() : nullptr,
+                CurrentLutView());
     const HRESULT hr = m_swapChain->Present(1, 0);
     if (FAILED(hr))
     {
@@ -760,6 +779,7 @@ Overlay::Status Overlay::Tick(const WarpParams& params, const OverlayView& view,
     ::SetFilter(c, m_filterB, m_filterC, m_filterLanczos);
     // Only for interpolating kernels (B = 0): a blurring one (Mitchell) lies outside the nearest texels by design.
     c.antiRinging = (m_antiRinging && m_filterB == 0.0f) ? 1.0f : 0.0f;
+    ::SetLut(c, LutApplied() ? m_luts[LutIndex()]->size : 0);  // SDR or HDR LUT, see Warp.hlsl
     if (m_osdVisible)
     {
         // centered horizontally; vertically centered, near the top or near the bottom of the desktop
@@ -928,7 +948,8 @@ bool Overlay::SaveSnapshot(const std::wstring& path, std::wstring& error)
 
     const bool cursor = m_lastConstants.cursorEnabled > 0.5f && m_cursor;
     m_pass.Draw(m_context.Get(), rtv.Get(), m_width, m_height, m_desktopView.Get(), cursor ? m_cursor->color.Get() : nullptr,
-                cursor ? m_cursor->factor.Get() : nullptr, m_lastConstants, m_lastConstants.osdEnabled > 0.5f ? m_osd.View() : nullptr);
+                cursor ? m_cursor->factor.Get() : nullptr, m_lastConstants, m_lastConstants.osdEnabled > 0.5f ? m_osd.View() : nullptr,
+                CurrentLutView());
     m_context->CopyResource(staging.Get(), target.Get());
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (FAILED(m_context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))

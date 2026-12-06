@@ -84,6 +84,7 @@ change is applied immediately:
 | T | next test pattern: geometry, convergence (fine 1-pixel grid), white, 50 % gray, off |
 | X | crosshair through the mouse pointer on/off |
 | W | warp on/off (shows the unwarped image for comparison) |
+| L | 3D LUT on/off (see [Color calibration](#color-calibration-3d-lut)) |
 | S | save the values to the INI |
 | P | move the panel (center, top, bottom) |
 | Q / Esc | close the calibration, the warp stays active |
@@ -230,6 +231,33 @@ GPU time per frame at 3840x2160 on an RTX 3060 Ti (rendering only happens when t
 | curved screen or barrel correction only | 0.76 ms | 0.76 ms |
 | curved screen + anamorphic 1.33 | 0.66 ms | 0.95 ms |
 | curved screen + anamorphic 2.0 | 0.56 ms | 1.51 ms |
+
+## Color calibration (3D LUT)
+
+A 3D LUT in the `.cube` format corrects the colors, the gray balance and the gamma (SDR) or the PQ tracking (HDR) of
+the display, e.g. one created with DisplayCAL/ArgyllCMS, Calman or ColourSpace. There is one for each output mode;
+the one of the current mode is applied, and switching HDR on or off in Windows switches the LUT with it:
+
+```ini
+lutSdr=luts\projector.cube       ; SDR: path, relative to the INI or absolute; empty = no LUT
+lutHdr=luts\projector-hdr.cube   ; HDR: empty = no LUT in HDR
+lutOffProcesses=mpv.exe          ; while one of these programs runs, no LUT is applied; empty (default) = never
+```
+
+| LUT | Input and output |
+|---|---|
+| `lutSdr` | display-encoded RGB 0..1 as sent to the display (sRGB/gamma, full range) |
+| `lutHdr` | BT.2020 primaries, SMPTE ST 2084 (PQ) encoded 0..1 (0 to 10000 nits): the HDR signal of the display, as used by dwm_lut, ColourSpace and Calman |
+
+- The LUT is applied last, after the warp, the brightness compensation, the test patterns, the OSD and the mouse
+  pointer, with tetrahedral interpolation. SDR output is dithered while it is active.
+- Windows' own HDR calibration (e.g. from the Windows HDR Calibration app) comes after it: measure with it in place,
+  or remove it.
+- Sizes 2 to 129 per axis, input range 0..1 only. Changed LUT files are reloaded automatically.
+- "3D LUT SDR/HDR" in the tray menu and L in the calibration switch the LUT on and off (not saved). Switch it off
+  for measuring a new LUT.
+- `lutOffProcesses` works like `anamorphicOffProcesses`, for players that apply their own calibration.
+- With `hdr=off` on an HDR display, or without HDR capture, no LUT is applied.
 
 ## Start menu and taskbar (UIAccess)
 

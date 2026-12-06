@@ -26,6 +26,11 @@ struct SharedState
     std::wstring display;                // GDI name of the warped output, empty = no overlay yet
     std::wstring hdrInfo;                // e.g. "on (SDR white 240 nits)", empty = no overlay
     std::wstring anamorphicPausedBy;     // running program that switches anamorphicFactor off, empty = active
+    bool lutOn = true;                   // 3D LUT switched on (tray menu, L in the calibration; not saved)
+    // 3D LUT of the current output mode (SDR/HDR), e.g. "display.cube (65x65x65), SDR", empty = none configured
+    std::wstring lutInfo;
+    bool lutLoaded = false;              // false: none for this mode or the file could not be loaded (lutInfo says why)
+    std::wstring lutPausedBy;            // running program that switches the LUT off, empty = active
     std::atomic<unsigned> version{ 0 };  // incremented on every change (not for the fields below)
 
     // written by the calibration, read by the render loop every frame

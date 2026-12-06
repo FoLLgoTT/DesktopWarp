@@ -224,6 +224,19 @@ bool LoadConfig(const std::wstring& path, Config& config, std::wstring& error)
     const std::wstring processes = ReadString(fullPath, kSettingsSection, L"anamorphicOffProcesses", &present);
     if (present)
         s.anamorphicOffProcesses = ParseProcessList(processes);  // empty = never switch off
+    s.lutOffProcesses = ParseProcessList(ReadString(fullPath, kSettingsSection, L"lutOffProcesses"));
+    for (auto [key, target] : { std::pair{ L"lutSdr", &s.lutSdr }, std::pair{ L"lutHdr", &s.lutHdr } })
+    {
+        auto v = ReadString(fullPath, kSettingsSection, key);
+        if (v.empty())
+            continue;
+        if (v.size() >= 2 && v.front() == L'"' && v.back() == L'"')
+            v = v.substr(1, v.size() - 2);
+        std::filesystem::path lut(v);
+        if (lut.is_relative())
+            lut = std::filesystem::path(fullPath).parent_path() / lut;  // relative to the INI
+        *target = lut.lexically_normal().wstring();
+    }
 
     if (auto v = ReadString(fullPath, kSettingsSection, L"hdr"); !v.empty())
     {

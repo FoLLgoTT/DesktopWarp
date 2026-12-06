@@ -2,6 +2,7 @@
 
 #include <cstring>
 #include <iterator>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 
@@ -66,6 +67,47 @@ void SetFilter(WarpConstants& c, double b, double cc, bool lanczos)
     }
 }
 
+bool CreateLutTexture(ID3D11Device* device, const Lut3D& lut, ComPtr<ID3D11ShaderResourceView>& view, std::wstring& error)
+{
+    view.Reset();
+    const size_t n = static_cast<size_t>(lut.size);
+    if (lut.size < Lut3D::kMinSize || lut.rgb.size() != n * n * n * 3)
+    {
+        error = L"Invalid LUT.";
+        return false;
+    }
+    // RGBA32F: the entries stay exact (FP16 has only 11 bits near 1), 4.4 MB for 65^3
+    std::vector<float> texels(n * n * n * 4);
+    for (size_t i = 0; i < n * n * n; ++i)
+    {
+        texels[i * 4 + 0] = lut.rgb[i * 3 + 0];
+        texels[i * 4 + 1] = lut.rgb[i * 3 + 1];
+        texels[i * 4 + 2] = lut.rgb[i * 3 + 2];
+        texels[i * 4 + 3] = 1.0f;
+    }
+    D3D11_TEXTURE3D_DESC desc{};
+    desc.Width = desc.Height = desc.Depth = static_cast<UINT>(n);
+    desc.MipLevels = 1;
+    desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    desc.Usage = D3D11_USAGE_IMMUTABLE;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    const D3D11_SUBRESOURCE_DATA init{ texels.data(), static_cast<UINT>(n * 16), static_cast<UINT>(n * n * 16) };
+    ComPtr<ID3D11Texture3D> texture;
+    if (FAILED(device->CreateTexture3D(&desc, &init, &texture)) || FAILED(device->CreateShaderResourceView(texture.Get(), nullptr, &view)))
+    {
+        error = L"Could not create the LUT texture.";
+        view.Reset();
+        return false;
+    }
+    return true;
+}
+
+void SetLut(WarpConstants& c, int size)
+{
+    c.lutEnabled = size >= Lut3D::kMinSize ? 1.0f : 0.0f;
+    c.lutSize = size >= Lut3D::kMinSize ? static_cast<float>(size) : 0.0f;
+}
+
 void SetCanvas(WarpConstants& c, const Canvas& canvas)
 {
     c.canvasOriginX = static_cast<float>(canvas.desktop.x / canvas.width);
@@ -111,7 +153,7 @@ bool WarpPass::Init(ID3D11Device* device, std::wstring& error)
 
 void WarpPass::Draw(ID3D11DeviceContext* context, ID3D11RenderTargetView* target, unsigned targetWidth, unsigned targetHeight,
                     ID3D11ShaderResourceView* source, ID3D11ShaderResourceView* cursorColor, ID3D11ShaderResourceView* cursorFactor,
-                    const WarpConstants& constants, ID3D11ShaderResourceView* osd)
+                    const WarpConstants& constants, ID3D11ShaderResourceView* osd, ID3D11ShaderResourceView* lut)
 {
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (SUCCEEDED(context->Map(m_constants.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
@@ -121,7 +163,7 @@ void WarpPass::Draw(ID3D11DeviceContext* context, ID3D11RenderTargetView* target
     }
 
     const D3D11_VIEWPORT viewport{ 0.0f, 0.0f, static_cast<float>(targetWidth), static_cast<float>(targetHeight), 0.0f, 1.0f };
-    ID3D11ShaderResourceView* views[4] = { source, cursorColor, cursorFactor, osd };
+    ID3D11ShaderResourceView* views[5] = { source, cursorColor, cursorFactor, osd, lut };
 
     context->OMSetRenderTargets(1, &target, nullptr);
     context->RSSetViewports(1, &viewport);
@@ -131,11 +173,11 @@ void WarpPass::Draw(ID3D11DeviceContext* context, ID3D11RenderTargetView* target
     context->PSSetShader(constants.filterRadius > 2.5f ? m_psLanczos.Get() : m_ps.Get(), nullptr, 0);
     context->PSSetConstantBuffers(0, 1, m_constants.GetAddressOf());
     context->PSSetSamplers(0, 1, m_sampler.GetAddressOf());
-    context->PSSetShaderResources(0, 4, views);
+    context->PSSetShaderResources(0, 5, views);
     context->Draw(3, 0);
 
-    ID3D11ShaderResourceView* none[4] = {};
-    context->PSSetShaderResources(0, 4, none);
+    ID3D11ShaderResourceView* none[5] = {};
+    context->PSSetShaderResources(0, 5, none);
     ID3D11RenderTargetView* noTarget = nullptr;
     context->OMSetRenderTargets(1, &noTarget, nullptr);
 }
