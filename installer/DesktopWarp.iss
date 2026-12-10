@@ -10,7 +10,7 @@
 ; The configuration lives in %APPDATA%\DesktopWarp\DesktopWarp.ini and is kept on uninstall.
 
 #ifndef AppVersion
-  #define AppVersion "1.4.2"
+  #define AppVersion "1.4.3"
 #endif
 #ifndef BuildDir
   #define BuildDir "..\build"
