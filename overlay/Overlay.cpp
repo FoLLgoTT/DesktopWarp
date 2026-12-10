@@ -362,6 +362,14 @@ bool Overlay::Init(const OutputInfo& output, bool allowHdr, std::wstring& error)
     ComPtr<IDXGIDevice1> dxgiDevice;
     if (SUCCEEDED(m_device.As(&dxgiDevice)))
         dxgiDevice->SetMaximumFrameLatency(1);
+    m_timing.Init(m_device.Get(), m_context.Get());
+    {
+        LARGE_INTEGER frequency{};
+        QueryPerformanceFrequency(&frequency);
+        const DXGI_RATIONAL rate = duplDesc.ModeDesc.RefreshRate;
+        const double hz = rate.Numerator != 0 && rate.Denominator != 0 ? static_cast<double>(rate.Numerator) / rate.Denominator : 60.0;
+        m_minPresentInterval = static_cast<LONGLONG>(0.75 * static_cast<double>(frequency.QuadPart) / std::clamp(hz, 20.0, 500.0));
+    }
 
     return CreateWindowAndSwapChain(error);
 }
@@ -412,7 +420,10 @@ bool Overlay::CreateWindowAndSwapChain(std::wstring& error)
     desc.Format = m_hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
     desc.SampleDesc.Count = 1;
     desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    desc.BufferCount = 2;
+    // Three buffers: one shown by DWM, one possibly still waiting for the next composition, one to draw into at once.
+    // With two the GPU often had to wait until the next refresh for a free buffer, every frame was shown one refresh
+    // later than necessary, and each time the desktop paused that delay changed (a repeated or skipped frame).
+    desc.BufferCount = 3;
     desc.Scaling = DXGI_SCALING_STRETCH;
     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
     desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
@@ -559,6 +570,7 @@ Overlay::Status Overlay::Capture(unsigned waitMs, bool& changed, std::wstring& e
         error = L"AcquireNextFrame failed: " + HrText(hr);
         return Status::Failed;
     }
+    const LONGLONG acquired = FrameTiming::Now();
 
     if (info.PointerShapeBufferSize > 0)
         m_cursorShapeChanged = true;
@@ -571,6 +583,7 @@ Overlay::Status Overlay::Capture(unsigned waitMs, bool& changed, std::wstring& e
         status = CopyFrame(resource.Get(), error);
         changed = status == Status::Ok;
     }
+    m_timing.OnCapture(info, acquired, changed);
     resource.Reset();
     m_duplication->ReleaseFrame();
     return status;
@@ -709,6 +722,7 @@ void Overlay::KeepTopmost(bool force)
     if (!force && now - m_lastTopmost < 250)
         return;
     m_lastTopmost = now;
+    SlowSection slow(L"Keeping the overlay topmost (SetWindowPos)");
     SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
 }
 
@@ -733,10 +747,17 @@ void Overlay::SetLuts(const std::shared_ptr<const Lut3D>& sdr, const std::shared
 Overlay::Status Overlay::RenderAndPresent(const WarpConstants& constants, std::wstring& error)
 {
     const bool cursor = constants.cursorEnabled > 0.5f && m_cursor;
+    const LONGLONG renderStart = FrameTiming::Now();
+    m_timing.OnDrawStart();
     m_pass.Draw(m_context.Get(), m_target.Get(), m_width, m_height, m_desktopView.Get(), cursor ? m_cursor->color.Get() : nullptr,
                 cursor ? m_cursor->factor.Get() : nullptr, constants, constants.osdEnabled > 0.5f ? m_osd.View() : nullptr,
                 CurrentLutView());
-    const HRESULT hr = m_swapChain->Present(1, 0);
+    m_timing.OnDrawn();
+    const LONGLONG presentStart = FrameTiming::Now();
+    // Sync interval 0: DWM shows the newest frame at its next composition and drops an older one that is still waiting.
+    // With 1 every queued frame is shown in turn, so one late frame delays the following ones as well. No tearing: the
+    // window is composed by DWM.
+    const HRESULT hr = m_swapChain->Present(0, 0);
     if (FAILED(hr))
     {
         error = L"Present failed: " + HrText(hr);
@@ -744,6 +765,7 @@ Overlay::Status Overlay::RenderAndPresent(const WarpConstants& constants, std::w
             error += L", reason: " + HrText(m_device->GetDeviceRemovedReason());
         return Status::Failed;
     }
+    m_timing.OnPresent(renderStart, presentStart, FrameTiming::Now());
     m_lastConstants = constants;
     m_rendered = true;
     ++m_framesRendered;
@@ -765,7 +787,11 @@ Overlay::Status Overlay::Tick(const WarpParams& params, const OverlayView& view,
     if (!m_desktop)
         return Status::Ok;
 
-    const bool cursorChanged = UpdateCursor();
+    bool cursorChanged;
+    {
+        SlowSection slow(L"Mouse pointer update");
+        cursorChanged = UpdateCursor();
+    }
 
     // The shader squeezes the desktop (and the OSD in it) for an anamorphic lens, but not the test patterns. With a test
     // pattern the panel is squeezed when it is drawn, so that it does not appear stretched through the lens.
@@ -868,10 +894,17 @@ Overlay::Status Overlay::Tick(const WarpParams& params, const OverlayView& view,
     }
 
     if (changed || cursorChanged || osdChanged || !m_rendered || std::memcmp(&c, &m_lastConstants, sizeof(c)) != 0)
+        m_renderPending = true;
+    // Present does not wait for the refresh (see RenderAndPresent): without a desktop change (mouse pointer, settings)
+    // render at most once per refresh, the next frame would replace it anyway.
+    const LONGLONG now = FrameTiming::Now();
+    if (m_renderPending && (changed || !m_rendered || now - m_lastPresent >= m_minPresentInterval))
     {
         const Status s = RenderAndPresent(c, error);
         if (s != Status::Ok)
             return s;
+        m_renderPending = false;
+        m_lastPresent = now;
     }
     KeepTopmost(false);
     return Status::Ok;

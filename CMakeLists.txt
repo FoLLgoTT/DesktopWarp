@@ -57,10 +57,11 @@ add_library(desktopwarp_app OBJECT
 	overlay/CursorHider.cpp overlay/CursorHider.h
 	overlay/Calibration.cpp overlay/Calibration.h
 	overlay/Osd.cpp overlay/Osd.h
+	overlay/FrameTiming.cpp overlay/FrameTiming.h
 	overlay/Log.cpp overlay/Log.h
 	res/DesktopWarp.rc res/resource.h)
 target_include_directories(desktopwarp_app PRIVATE res)
-target_link_libraries(desktopwarp_app PUBLIC warpshader dxgi dcomp d2d1 dwrite magnification user32 gdi32 shell32 advapi32)
+target_link_libraries(desktopwarp_app PUBLIC warpshader dxgi dcomp d2d1 dwrite dwmapi magnification user32 gdi32 shell32 advapi32)
 
 add_executable(DesktopWarp WIN32)
 target_link_libraries(DesktopWarp PRIVATE desktopwarp_app)

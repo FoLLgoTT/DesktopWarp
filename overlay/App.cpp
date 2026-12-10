@@ -15,10 +15,13 @@
 #include <TlHelp32.h>
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <filesystem>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <thread>
 
 namespace
@@ -77,30 +80,128 @@ namespace
         return true;
     }
 
-    // Returns the first running program from names (normalized "name.exe"), or an empty string.
-    std::wstring FindRunningProcess(const std::vector<std::wstring>& names)
+    // Programs that pause the anamorphic correction and the 3D LUT (normalized "name.exe").
+    struct ProcessLists
     {
-        if (names.empty())
-            return {};
+        std::vector<std::wstring> anamorphic;
+        std::vector<std::wstring> lut;
+        bool operator==(const ProcessLists&) const = default;
+    };
+
+    struct RunningProcesses
+    {
+        std::wstring anamorphic;  // first running program of each list, empty = none
+        std::wstring lut;
+    };
+
+    // One snapshot of all processes (takes 10 to 30 ms with many processes).
+    RunningProcesses FindRunningProcesses(const ProcessLists& lists)
+    {
+        RunningProcesses found;
+        if (lists.anamorphic.empty() && lists.lut.empty())
+            return found;
         const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if (snapshot == INVALID_HANDLE_VALUE)
-            return {};
-        std::wstring found;
-        PROCESSENTRY32W entry{ sizeof(entry) };
-        for (BOOL ok = Process32FirstW(snapshot, &entry); ok && found.empty(); ok = Process32NextW(snapshot, &entry))
-        {
+            return found;
+        auto match = [](const std::vector<std::wstring>& names, const wchar_t* exe, std::wstring& result) {
+            if (!result.empty())
+                return;
             for (const auto& name : names)
             {
-                if (_wcsicmp(entry.szExeFile, name.c_str()) == 0)
+                if (_wcsicmp(exe, name.c_str()) == 0)
                 {
-                    found = entry.szExeFile;
-                    break;
+                    result = exe;
+                    return;
                 }
             }
+        };
+        PROCESSENTRY32W entry{ sizeof(entry) };
+        for (BOOL ok = Process32FirstW(snapshot, &entry); ok; ok = Process32NextW(snapshot, &entry))
+        {
+            match(lists.anamorphic, entry.szExeFile, found.anamorphic);
+            match(lists.lut, entry.szExeFile, found.lut);
         }
         CloseHandle(snapshot);
         return found;
     }
+
+    // Polls the running processes once per second in its own thread, so that the snapshot does not hold up the
+    // render loop.
+    class ProcessWatcher
+    {
+    public:
+        ProcessWatcher() : m_thread(&ProcessWatcher::Run, this) {}
+        ~ProcessWatcher()
+        {
+            {
+                std::lock_guard lock(m_mutex);
+                m_stop = true;
+            }
+            m_wake.notify_all();
+            m_thread.join();
+        }
+        ProcessWatcher(const ProcessWatcher&) = delete;
+        ProcessWatcher& operator=(const ProcessWatcher&) = delete;
+
+        // Sets the lists to look for; returns true and the result if there is one for exactly these lists.
+        bool Get(const ProcessLists& lists, RunningProcesses& result)
+        {
+            std::lock_guard lock(m_mutex);
+            if (!(lists == m_lists))
+            {
+                m_lists = lists;
+                ++m_version;
+                m_wake.notify_all();  // check at once
+                return false;
+            }
+            if (m_resultVersion != m_version)
+                return false;
+            result = m_result;
+            return true;
+        }
+
+        // Result found by the caller itself for these lists (checked without waiting).
+        void Set(const ProcessLists& lists, const RunningProcesses& result)
+        {
+            std::lock_guard lock(m_mutex);
+            m_lists = lists;
+            ++m_version;  // always: a snapshot the thread started before this one is older and must be discarded
+            m_result = result;
+            m_resultVersion = m_version;
+        }
+
+    private:
+        void Run()
+        {
+            std::unique_lock lock(m_mutex);
+            unsigned checked = 0;
+            while (!m_stop)
+            {
+                m_wake.wait_for(lock, std::chrono::seconds(1), [&] { return m_stop || m_version != checked; });
+                if (m_stop)
+                    break;
+                const ProcessLists lists = m_lists;
+                const unsigned version = checked = m_version;
+                lock.unlock();
+                const RunningProcesses result = FindRunningProcesses(lists);
+                lock.lock();
+                if (version == m_version)
+                {
+                    m_result = result;
+                    m_resultVersion = version;
+                }
+            }
+        }
+
+        std::mutex m_mutex;
+        std::condition_variable m_wake;
+        bool m_stop = false;
+        ProcessLists m_lists;
+        unsigned m_version = 0;
+        RunningProcesses m_result;
+        unsigned m_resultVersion = ~0u;
+        std::thread m_thread;  // last: starts after the other members are initialized
+    };
 
     std::filesystem::file_time_type WriteTime(const std::wstring& path)
     {
@@ -158,7 +259,8 @@ namespace
         double m_sdrWhite = 0.0;  // last logged SDR white level, 0 = none yet
         std::wstring m_hdrInfo;   // shown in the tray tip and the calibration display
         std::wstring m_anamorphicPausedBy;
-        ULONGLONG m_nextProcessCheck = 0;
+        bool m_processCheckNow = true;   // check the processes at once instead of waiting for the watcher thread
+        ProcessWatcher m_processWatcher;
         struct LutLoadResult
         {
             std::wstring path;                        // the file that was read
@@ -357,7 +459,7 @@ namespace
         m_allowHdr = config.settings.hdr;
         m_antiAliasing = config.settings.antiAliasing;
         m_calibrationBlocksAllKeys = config.settings.calibrationBlocksAllKeys;
-        m_nextProcessCheck = 0;
+        m_processCheckNow = true;
 
         bool keptCalibration = false;
         {
@@ -411,7 +513,7 @@ namespace
             if (slot.lut)
                 Log(std::wstring(slot.mode) + L" 3D LUT removed.");
             slot.lut = nullptr;
-            m_nextProcessCheck = 0;  // lutOffProcesses only count while a LUT is loaded
+            m_processCheckNow = true;  // lutOffProcesses only count while a LUT is loaded
             PublishLutState();
             return;
         }
@@ -463,7 +565,7 @@ namespace
                 slot.lut = nullptr;
                 slot.loadedPath.clear();
             }
-            m_nextProcessCheck = 0;  // lutOffProcesses only count while a LUT is loaded
+            m_processCheckNow = true;  // lutOffProcesses only count while a LUT is loaded
             PublishLutState();
         }
     }
@@ -655,14 +757,27 @@ namespace
 
     void App::UpdateProcessPauses(double anamorphicFactor)
     {
-        // Polled once per second; the snapshot of all processes takes well below a millisecond.
-        const ULONGLONG now = GetTickCount64();
-        if (now < m_nextProcessCheck)
+        ProcessLists lists;
+        if (anamorphicFactor != 1.0)
+            lists.anamorphic = m_anamorphicOffProcesses;
+        if (AnyLut())
+            lists.lut = m_lutOffProcesses;
+        RunningProcesses found;
+        if (m_processCheckNow)
+        {
+            // At the start and when the settings change: check at once, so that the correction or the LUT is not
+            // shown for a moment while one of the programs runs. Otherwise the watcher thread polls once per second.
+            m_processCheckNow = false;
+            found = FindRunningProcesses(lists);
+            m_processWatcher.Set(lists, found);
+        }
+        else if (!m_processWatcher.Get(lists, found))
+        {
             return;
-        m_nextProcessCheck = now + 1000;
+        }
 
-        const std::wstring anamorphic = anamorphicFactor != 1.0 ? FindRunningProcess(m_anamorphicOffProcesses) : std::wstring();
-        const std::wstring lut = AnyLut() ? FindRunningProcess(m_lutOffProcesses) : std::wstring();
+        const std::wstring& anamorphic = found.anamorphic;
+        const std::wstring& lut = found.lut;
         if (anamorphic == m_anamorphicPausedBy && lut == m_lutPausedBy)
             return;
         if (anamorphic != m_anamorphicPausedBy && anamorphicFactor != 1.0)
@@ -1013,13 +1128,16 @@ namespace
 
         while (!g_quit)
         {
-            MSG msg;
-            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
             {
-                if (msg.message == WM_QUIT)
-                    g_quit = true;
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+                SlowSection slow(L"Window messages");
+                MSG msg;
+                while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
+                {
+                    if (msg.message == WM_QUIT)
+                        g_quit = true;
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
             }
             if (g_quit)
                 break;
@@ -1032,7 +1150,10 @@ namespace
                 m_calibration.reset();
                 Log(L"Calibration finished.");
             }
-            CheckConfigChanged();
+            {
+                SlowSection slow(L"Checking the INI and LUT files");
+                CheckConfigChanged();
+            }
 
             WarpParams params;
             bool enabled;
@@ -1070,7 +1191,10 @@ namespace
                 if (AnyLut())
                     Log(lutOn ? L"3D LUT switched on." : L"3D LUT switched off.");
             }
-            UpdateProcessPauses(params.anamorphicFactor);
+            {
+                SlowSection slow(L"Process check (anamorphicOffProcesses, lutOffProcesses)");
+                UpdateProcessPauses(params.anamorphicFactor);
+            }
             if (!m_anamorphicPausedBy.empty())
                 params.anamorphicFactor = 1.0;
 
@@ -1104,7 +1228,10 @@ namespace
                 }
             }
 
-            UpdateCanvas();
+            {
+                SlowSection slow(L"Canvas check");
+                UpdateCanvas();
+            }
             if (m_rebuild)
                 continue;
 
