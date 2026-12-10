@@ -1,5 +1,6 @@
 #pragma once
 
+#include "FrameTiming.h"
 #include "Osd.h"
 #include "WarpShader.h"
 
@@ -159,6 +160,9 @@ private:
     bool m_visible = false;
     bool m_rendered = false;
     ULONGLONG m_lastTopmost = 0;
+    bool m_renderPending = false;        // something changed that is not shown yet
+    LONGLONG m_lastPresent = 0;          // QPC
+    LONGLONG m_minPresentInterval = 0;   // QPC ticks, 3/4 of a refresh: renders without a desktop change
     WarpConstants m_lastConstants{};
 
     std::unordered_map<HCURSOR, CursorImage> m_cursorCache;
@@ -171,4 +175,6 @@ private:
 
     unsigned m_framesCaptured = 0;
     unsigned m_framesRendered = 0;
+
+    FrameTiming m_timing;  // last member: its thread stops before the device is released
 };
