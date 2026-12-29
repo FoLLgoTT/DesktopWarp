@@ -1,6 +1,8 @@
-# DesktopWarp
+<p align="center">
+  <img src="docs/logo.png" alt="DesktopWarp logo" width="180">
+</p>
 
-<img src="docs/logo.png" alt="DesktopWarp logo" width="96" align="right">
+# DesktopWarp
 
 Warps the entire Windows desktop, including the mouse pointer, for projection onto a curved screen, also with an
 anamorphic lens.

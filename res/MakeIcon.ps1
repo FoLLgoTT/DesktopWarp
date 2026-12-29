@@ -10,6 +10,7 @@ $sizes = 16, 20, 24, 32, 40, 48, 64, 96, 128, 256
 $left = 14.0; $right = 242.0
 $topSide = 34.0; $topMid = 104.0        # top edge: y at the sides, y of the Bezier control point in the middle
 $bottomSide = 222.0; $bottomMid = 152.0
+$frameWidth = 9.0; $gridColumns = 6
 
 function New-Color([string]$hex, [int]$alpha = 255)
 {
@@ -37,9 +38,9 @@ function New-ScreenPath
 	$p
 }
 
-function New-IconImage([int]$size)
+function New-IconImage([int]$size, [int]$height = $size)
 {
-	$bmp = New-Object System.Drawing.Bitmap $size, $size, ([System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+	$bmp = New-Object System.Drawing.Bitmap $size, $height, ([System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
 	$g = [System.Drawing.Graphics]::FromImage($bmp)
 	$g.SmoothingMode = 'AntiAlias'
 	$g.PixelOffsetMode = 'HighQuality'
@@ -75,9 +76,9 @@ function New-IconImage([int]$size)
 			}
 			$g.DrawLines($gridPen, [System.Drawing.PointF[]]$points)
 		}
-		foreach ($k in 1..5)
+		foreach ($k in 1..($gridColumns - 1))
 		{
-			$x = $left + ($right - $left) * $k / 6
+			$x = $left + ($right - $left) * $k / $gridColumns
 			$g.DrawLine($gridPen, $x, (Get-EdgeY $topSide $topMid $x), $x, (Get-EdgeY $bottomSide $bottomMid $x))
 		}
 		$g.ResetClip()
@@ -85,7 +86,7 @@ function New-IconImage([int]$size)
 	}
 
 	# frame
-	$framePen = New-Object System.Drawing.Pen (New-Color '#1B2433'), ([Math]::Max(9.0, 1.25 * $px))
+	$framePen = New-Object System.Drawing.Pen (New-Color '#1B2433'), ([Math]::Max($frameWidth, 1.25 * $px))
 	$framePen.LineJoin = 'Round'
 	$g.DrawPath($framePen, $screen)
 
@@ -122,14 +123,8 @@ $target = Join-Path $PSScriptRoot 'DesktopWarp.ico'
 [System.IO.File]::WriteAllBytes($target, $out.ToArray())
 Write-Output "Written: $target ($($out.Length) bytes, sizes $($sizes -join ', '))"
 
-# README logo and GitHub social preview (Settings > General > Social preview, 1280x640)
+# GitHub social preview (Settings > General > Social preview, 1280x640)
 $docs = Join-Path (Split-Path $PSScriptRoot) 'docs'
-
-$logo = New-IconImage 128
-$target = Join-Path $docs 'logo.png'
-$logo.Save($target, [System.Drawing.Imaging.ImageFormat]::Png)
-$logo.Dispose()
-Write-Output "Written: $target"
 
 $preview = New-Object System.Drawing.Bitmap 1280, 640, ([System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
 $g = [System.Drawing.Graphics]::FromImage($preview)
@@ -159,4 +154,16 @@ $g.DrawString("HDR${dot}3D LUT color calibration", $smallFont, $light, 546, 476)
 $target = Join-Path $docs 'social-preview.png'
 $preview.Save($target, [System.Drawing.Imaging.ImageFormat]::Png)
 foreach ($o in $titleFont, $textFont, $smallFont, $white, $light, $accent, $background, $g, $preview) { $o.Dispose() }
+Write-Output "Written: $target"
+
+# README logo: 16:9 screen with a flatter curve in a 256x144 box, larger than shown in the README for high DPI
+$left = 4.0; $right = 252.0
+$topSide = 3.6; $topMid = 33.6
+$bottomSide = 140.4; $bottomMid = 110.4
+$frameWidth = 6.0; $gridColumns = 6
+
+$logo = New-IconImage 480 270
+$target = Join-Path $docs 'logo.png'
+$logo.Save($target, [System.Drawing.Imaging.ImageFormat]::Png)
+$logo.Dispose()
 Write-Output "Written: $target"
